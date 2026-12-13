@@ -2,6 +2,7 @@ package com.lgcast.player
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -10,12 +11,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.w3c.dom.Element
@@ -31,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.concurrent.thread
+import kotlin.coroutines.coroutineContext
 
 class UpstreamMetaCache(private val context: Context) {
     private val cache = ConcurrentHashMap<String, UpstreamInfo>()
@@ -155,6 +159,12 @@ class ConcurrentProxyServer(
     private var running = false
 
     val streamClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 32
+            },
+        )
         .connectionPool(ConnectionPool(32, 2, TimeUnit.MINUTES))
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
@@ -198,55 +208,60 @@ class ConcurrentProxyServer(
     }
 
     private suspend fun handleSocket(socket: Socket) {
-        socket.use { sock ->
-            val input = BufferedInputStream(sock.getInputStream(), 16 * 1024)
-            val out = sock.getOutputStream()
+        try {
+            socket.use { sock ->
+                val input = BufferedInputStream(sock.getInputStream(), 16 * 1024)
+                val out = sock.getOutputStream()
 
-            val headerBytes = readHeaderBlock(input) ?: return
-            val headerText = String(headerBytes, Charsets.ISO_8859_1)
-            val lines = headerText.split("\r\n")
-            if (lines.isEmpty()) return
+                val headerBytes = readHeaderBlock(input) ?: return
+                val headerText = String(headerBytes, Charsets.ISO_8859_1)
+                val lines = headerText.split("\r\n")
+                if (lines.isEmpty()) return
 
-            val reqParts = lines[0].split(" ")
-            if (reqParts.size < 2) return
-            val method = reqParts[0].uppercase()
-            val rawTarget = reqParts[1]
-            val path = rawTarget.substringBefore("?")
+                val reqParts = lines[0].split(" ")
+                if (reqParts.size < 2) return
+                val method = reqParts[0].uppercase()
+                val rawTarget = reqParts[1]
+                val path = rawTarget.substringBefore("?")
 
-            val headers = linkedMapOf<String, String>()
-            for (i in 1 until lines.size) {
-                val colon = lines[i].indexOf(':')
-                if (colon > 0) {
-                    headers[lines[i].substring(0, colon).trim().lowercase()] = lines[i].substring(colon + 1).trim()
+                val headers = linkedMapOf<String, String>()
+                for (i in 1 until lines.size) {
+                    val colon = lines[i].indexOf(':')
+                    if (colon > 0) {
+                        headers[lines[i].substring(0, colon).trim().lowercase()] = lines[i].substring(colon + 1).trim()
+                    }
                 }
-            }
 
-            val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
-            val body = if (contentLen > 0) readExact(input, contentLen) else ByteArray(0)
+                val contentLen = headers["content-length"]?.toIntOrNull() ?: 0
+                val body = if (contentLen > 0) readExact(input, contentLen) else ByteArray(0)
 
-            when {
-                path == "/dms/device.xml" -> sendXml(out, method == "HEAD", dms.deviceXml())
-                path == "/dms/cds.xml" -> sendXml(out, method == "HEAD", MediaServerConfig.CDS_SCPD_XML)
-                path == "/dms/cms.xml" -> sendXml(out, method == "HEAD", MediaServerConfig.CMS_SCPD_XML)
-                path.startsWith("/dms/event/") -> handleEvent(out, method, path, headers)
-                path == "/dms/control/cds" && method == "POST" -> handleCdsPost(out, headers, body)
-                path == "/dms/control/cms" && method == "POST" -> handleCmsPost(out, headers)
-                else -> {
-                    val epMatch = Regex("^(?:/pl/(\\d+))?/ep/(\\d+)(?:\\.[^/]+)?$").matchEntire(path)
-                    if (epMatch == null) {
-                        sendSimple(out, 404, "Not Found", "Not found")
-                    } else {
-                        val plId = epMatch.groupValues[1].toIntOrNull()
-                        val epIdx = epMatch.groupValues[2].toInt()
-                        val ep = dms.resolveEpisode(plId, epIdx)
-                        if (ep == null) {
-                            sendSimple(out, 404, "Not Found", "Episode not found")
+                when {
+                    path == "/dms/device.xml" -> sendXml(out, method == "HEAD", dms.deviceXml())
+                    path == "/dms/cds.xml" -> sendXml(out, method == "HEAD", MediaServerConfig.CDS_SCPD_XML)
+                    path == "/dms/cms.xml" -> sendXml(out, method == "HEAD", MediaServerConfig.CMS_SCPD_XML)
+                    path.startsWith("/dms/event/") -> handleEvent(out, method, path, headers)
+                    path == "/dms/control/cds" && method == "POST" -> handleCdsPost(out, headers, body)
+                    path == "/dms/control/cms" && method == "POST" -> handleCmsPost(out, headers)
+                    else -> {
+                        val epMatch = Regex("^(?:/pl/(\\d+))?/ep/(\\d+)(?:\\.[^/]+)?$").matchEntire(path)
+                        if (epMatch == null) {
+                            sendSimple(out, 404, "Not Found", "Not found")
                         } else {
-                            handleEpisode(out, method, headers["range"], ep)
+                            val plId = epMatch.groupValues[1].toIntOrNull()
+                            val epIdx = epMatch.groupValues[2].toInt()
+                            val ep = dms.resolveEpisode(plId, epIdx)
+                            if (ep == null) {
+                                sendSimple(out, 404, "Not Found", "Episode not found")
+                            } else {
+                                handleEpisode(out, method, headers["range"], ep)
+                            }
                         }
                     }
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
         }
     }
 
@@ -539,14 +554,18 @@ class ConcurrentProxyServer(
         var url = targetUrl
         val buf = ByteArray(64 * 1024)
         for (attempt in 0..2) {
-            try {
-                val req = Request.Builder()
+            coroutineContext.ensureActive()
+            val call = streamClient.newCall(
+                Request.Builder()
                     .url(url)
                     .header("User-Agent", MediaUtils.USER_AGENT)
                     .header("Range", "bytes=$start-$end")
                     .get()
-                    .build()
-                streamClient.newCall(req).execute().use { resp ->
+                    .build(),
+            )
+            val reg = coroutineContext[Job]?.invokeOnCompletion { call.cancel() }
+            try {
+                call.execute().use { resp ->
                     if (resp.code in listOf(401, 403, 410) && attempt == 0) {
                         dms.metaCache.invalidate(ep.url)
                         url = dms.metaCache.resolve(ep).finalUrl
@@ -555,6 +574,7 @@ class ConcurrentProxyServer(
                     if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
                     val bs = resp.body?.byteStream() ?: return
                     while (true) {
+                        coroutineContext.ensureActive()
                         val n = bs.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)
@@ -562,9 +582,13 @@ class ConcurrentProxyServer(
                     out.flush()
                     return
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 if (attempt == 2) throw e
                 delay(300L * (attempt + 1))
+            } finally {
+                reg?.dispose()
             }
         }
     }
@@ -573,26 +597,41 @@ class ConcurrentProxyServer(
         val expected = (cEnd - cStart + 1).toInt()
         var url = targetUrl
         for (attempt in 0..3) {
-            try {
-                val req = Request.Builder()
+            coroutineContext.ensureActive()
+            val call = streamClient.newCall(
+                Request.Builder()
                     .url(url)
                     .header("User-Agent", MediaUtils.USER_AGENT)
                     .header("Range", "bytes=$cStart-$cEnd")
                     .get()
-                    .build()
-                streamClient.newCall(req).execute().use { resp ->
+                    .build(),
+            )
+            val reg = coroutineContext[Job]?.invokeOnCompletion { call.cancel() }
+            try {
+                call.execute().use { resp ->
                     if (resp.code in listOf(401, 403, 410) && attempt == 0) {
                         dms.metaCache.invalidate(ep.url)
                         url = dms.metaCache.resolve(ep).finalUrl
                         return@use
                     }
                     if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
-                    val bytes = resp.body?.bytes() ?: ByteArray(0)
-                    if (bytes.size == expected) return bytes
-                    if (bytes.size > expected) return bytes.copyOfRange(0, expected)
+                    val bs = resp.body?.byteStream() ?: return@use
+                    val data = ByteArray(expected)
+                    var totalRead = 0
+                    while (totalRead < expected) {
+                        coroutineContext.ensureActive()
+                        val n = bs.read(data, totalRead, expected - totalRead)
+                        if (n <= 0) break
+                        totalRead += n
+                    }
+                    if (totalRead == expected) return data
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 if (attempt == 3) throw e
+            } finally {
+                reg?.dispose()
             }
             delay(250L * (attempt + 1))
         }
@@ -606,51 +645,60 @@ class ConcurrentProxyServer(
         end: Long,
         out: OutputStream,
     ) = coroutineScope {
-        val chunks = mutableListOf<Pair<Long, Long>>()
-        var pos = start
         val cSize = chunkBytes.toLong()
-        while (pos <= end) {
-            val cEnd = minOf(end, pos + cSize - 1L)
-            chunks.add(pos to cEnd)
-            pos = cEnd + 1L
+        val total = (((end - start) / cSize) + 1L).toInt()
+        val conns = connections
+        val maxWindowByRam = maxOf(2, (24 * 1024 * 1024) / chunkBytes.coerceAtLeast(256 * 1024))
+        val window = minOf(maxOf(conns + 2, 6), maxWindowByRam)
+        val sem = Semaphore(conns)
+        val inFlight = ConcurrentHashMap<Int, CompletableDeferred<ByteArray>>()
+        val jobs = ConcurrentHashMap<Int, Job>()
+
+        fun chunkRange(idx: Int): Pair<Long, Long> {
+            val cStart = start + idx.toLong() * cSize
+            val cEnd = minOf(end, cStart + cSize - 1L)
+            return cStart to cEnd
         }
 
-        val total = chunks.size
-        val conns = connections
-        val prefetch = maxOf(conns + 2, 8)
-        val sem = Semaphore(conns)
-        val futures = Array(total) { CompletableDeferred<ByteArray>() }
-        val gate = Array(total) { CompletableDeferred<Unit>() }
-        for (i in 0 until minOf(total, prefetch + 1)) gate[i].complete(Unit)
-
-        val jobs = mutableListOf<Job>()
-        for (idx in 1 until total) {
-            jobs += launch(Dispatchers.IO) {
+        fun launchChunk(idx: Int) {
+            val (cStart, cEnd) = chunkRange(idx)
+            val def = CompletableDeferred<ByteArray>()
+            inFlight[idx] = def
+            jobs[idx] = launch(Dispatchers.IO) {
                 try {
-                    gate[idx].await()
                     val data = sem.withPermit {
-                        fetchChunk(ep, targetUrl, chunks[idx].first, chunks[idx].second)
+                        fetchChunk(ep, targetUrl, cStart, cEnd)
                     }
-                    futures[idx].complete(data)
+                    def.complete(data)
                 } catch (e: Throwable) {
-                    futures[idx].completeExceptionally(e)
+                    def.completeExceptionally(e)
                 }
             }
         }
 
+        for (i in 1..minOf(total - 1, window)) {
+            launchChunk(i)
+        }
+
         try {
-            streamRangeDirect(ep, targetUrl, chunks[0].first, chunks[0].second, out)
-            if (prefetch + 1 < total) gate[prefetch + 1].complete(Unit)
+            val (c0Start, c0End) = chunkRange(0)
+            streamRangeDirect(ep, targetUrl, c0Start, c0End, out)
 
             for (idx in 1 until total) {
-                val data = futures[idx].await()
+                val def = inFlight.remove(idx)!!
+                val data = def.await()
+                jobs.remove(idx)
                 out.write(data)
-                val openIdx = idx + prefetch + 1
-                if (openIdx < total) gate[openIdx].complete(Unit)
+                val nextLaunch = idx + window
+                if (nextLaunch < total) {
+                    launchChunk(nextLaunch)
+                }
             }
             out.flush()
         } finally {
-            for (j in jobs) j.cancel()
+            for (j in jobs.values) j.cancel()
+            jobs.clear()
+            inFlight.clear()
         }
     }
 }
