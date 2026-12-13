@@ -107,9 +107,6 @@ class CastService : Service() {
             ACTION_STOP -> {
                 exitingByUser = true
                 notifJob?.cancel()
-                CoroutineScope(Dispatchers.IO).launch {
-                    runCatching { repo.playbackController?.stop() }
-                }
                 repo.stopServer()
                 releaseKeepAliveLocks()
                 sendBroadcast(Intent(ACTION_APP_EXIT).setPackage(packageName))
@@ -135,7 +132,9 @@ class CastService : Service() {
         notifJob?.cancel()
         scope.cancel()
         releaseKeepAliveLocks()
-        CastRepository.get(this).stopServer()
+        if (!exitingByUser) {
+            CastRepository.get(this).stopServer()
+        }
         super.onDestroy()
     }
 

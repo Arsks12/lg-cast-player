@@ -461,8 +461,17 @@ class PlaylistPlaybackController(
     private var seekLastTvRel: Int = -1
     private var seekSawTransitionOrJump: Boolean = false
     private var lastStateName: String = "PLAYING"
+    @Volatile
     private var seekJob: Job? = null
     private val seekSoapMutex = Mutex()
+    private var loadingEpisode: Boolean = false
+    private var playGeneration: Long = 0L
+
+    private fun ensureMonitorRunning() {
+        if (monitorJob?.isActive != true) {
+            startMonitor()
+        }
+    }
 
     fun setInitialIndex(idx: Int) {
         synchronized(lock) {
@@ -487,11 +496,14 @@ class PlaylistPlaybackController(
     fun proxyUrl(ep: Episode, pid: Int = plId): String = "$baseUrl/pl/$pid/ep/${ep.index}${ep.ext}"
 
     fun startMonitor() {
-        if (monitorJob != null) return
+        if (monitorJob?.isActive == true) return
         monitorJob = scope.launch {
             while (isActive) {
                 delay(1500)
                 try {
+                    val isLoadingNow = synchronized(lock) { loadingEpisode }
+                    if (isLoadingNow) continue
+
                     val (state, status) = dlna.getTransportInfo()
                     val (relTime, duration, trackUri) = dlna.getPositionInfo()
                     val relSec = MediaUtils.parseHms(relTime)
@@ -500,8 +512,13 @@ class PlaylistPlaybackController(
 
                     var shouldAdvance = false
                     var syncedIdx: Int? = null
-                    var snapIdx: Int
-                    var snapPl: Int
+                    var skipPoll = false
+                    var snapIdx = 0
+                    var snapPl = 1
+                    var snapHold: Int? = null
+                    var snapPending = 0
+                    var snapLastRel = 0
+                    var snapLastDur = 0
                     var prevFinishedEp: Episode? = null
                     var prevFinishedDur = 0
                     var activeEp: Episode? = null
@@ -509,6 +526,10 @@ class PlaylistPlaybackController(
                     var progressDur = 0
 
                     synchronized(lock) {
+                        if (loadingEpisode) {
+                            skipPoll = true
+                            return@synchronized
+                        }
                         lastStateName = state
                         val activePl = plId
                         val uriPl = uriM?.groupValues?.get(1)?.toIntOrNull() ?: activePl
@@ -570,16 +591,21 @@ class PlaylistPlaybackController(
                         }
                         snapIdx = currentIdx
                         snapPl = plId
+                        snapHold = seekHoldTarget
+                        snapPending = pendingResumeSec
+                        snapLastRel = lastRelSec
+                        snapLastDur = lastDurSec
                     }
 
-                    val activeHold = seekHoldTarget
-                    val isTransientZero = (state in listOf("TRANSITIONING", "LG_TRANSITIONING", "PAUSED_PLAYBACK", "PAUSED") && relSec == 0 && lastRelSec > 0) ||
-                        (pendingResumeSec > 0 && lastRelSec > 0)
-                    val effRelSec = activeHold ?: if (isTransientZero) lastRelSec else relSec
-                    val effDurSec = if (durSec == 0 && lastDurSec > 0 && state !in listOf("STOPPED", "NO_MEDIA_PRESENT")) lastDurSec else durSec
-                    val effRelStr = if (activeHold != null || isTransientZero) MediaUtils.formatHms(effRelSec) else relTime
+                    if (skipPoll) continue
+
+                    val isTransientZero = (state in listOf("TRANSITIONING", "LG_TRANSITIONING", "PAUSED_PLAYBACK", "PAUSED") && relSec == 0 && snapLastRel > 0) ||
+                        (snapPending > 0 && snapLastRel > 0)
+                    val effRelSec = snapHold ?: if (isTransientZero) snapLastRel else relSec
+                    val effDurSec = if (durSec == 0 && snapLastDur > 0 && state !in listOf("STOPPED", "NO_MEDIA_PRESENT")) snapLastDur else durSec
+                    val effRelStr = if (snapHold != null || isTransientZero) MediaUtils.formatHms(effRelSec) else relTime
                     val effDurStr = if (effDurSec != durSec) MediaUtils.formatHms(effDurSec) else duration
-                    val effBuffering = activeHold != null || pendingResumeSec > 0 || state in listOf("TRANSITIONING", "LG_TRANSITIONING", "BUFFERING")
+                    val effBuffering = snapHold != null || snapPending > 0 || state in listOf("TRANSITIONING", "LG_TRANSITIONING", "BUFFERING")
                     onState(PlaybackSnapshot(state, status, effRelSec, effDurSec, effRelStr, effDurStr, snapIdx, snapPl, effBuffering))
 
                     prevFinishedEp?.let { onProgress?.invoke(it, 0, prevFinishedDur, true) }
@@ -604,57 +630,107 @@ class PlaylistPlaybackController(
     suspend fun playEpisode(oneBased: Int, resumeSec: Int = 0) = withContext(Dispatchers.IO) {
         val list = episodes
         if (oneBased < 1 || oneBased > list.size) return@withContext
+        ensureMonitorRunning()
         val ep = list[oneBased - 1]
         val pid = plId
-        val uri = proxyUrl(ep, pid)
-        val size = metaCache.resolveSync(ep).size
         val targetResume = maxOf(0, resumeSec)
 
+        val gen: Long
+        val initSnap: PlaybackSnapshot
         synchronized(lock) {
+            playGeneration += 1L
+            gen = playGeneration
+            loadingEpisode = true
             currentIdx = oneBased - 1
             manualStop = true
             hasPlayed = false
             pendingResumeSec = targetResume
             seekHoldTarget = null
+            seekHoldDispatched = false
+            seekLastTvRel = -1
+            seekSawTransitionOrJump = false
             seekJob?.cancel()
+            seekJob = null
             lastRelSec = targetResume
             lastDurSec = 0
+            lastStateName = "TRANSITIONING"
+            initSnap = PlaybackSnapshot(
+                state = "TRANSITIONING",
+                status = "OK",
+                relSec = targetResume,
+                durSec = 0,
+                relTime = MediaUtils.formatHms(targetResume),
+                duration = "00:00:00",
+                currentIdx = oneBased - 1,
+                plId = pid,
+                isBuffering = true,
+            )
         }
+        onState(initSnap)
+
+        val uri = proxyUrl(ep, pid)
+        val size = metaCache.resolveSync(ep).size
+
         try {
-            dlna.stop()
-        } catch (_: Exception) {
+            try {
+                dlna.stop()
+            } catch (_: Exception) {
+            }
+            delay(250)
+            if (synchronized(lock) { playGeneration != gen }) return@withContext
+            dlna.setAvTransportUri(uri, ep.title, ep.mimeType, size)
+            if (synchronized(lock) { playGeneration != gen }) return@withContext
+            dlna.play()
+        } finally {
+            synchronized(lock) {
+                if (playGeneration == gen) {
+                    loadingEpisode = false
+                    manualStop = false
+                }
+            }
         }
-        delay(250)
-        dlna.setAvTransportUri(uri, ep.title, ep.mimeType, size)
-        dlna.play()
-        synchronized(lock) {
-            manualStop = false
-        }
+        if (synchronized(lock) { playGeneration != gen }) return@withContext
+
         queueNextAsync(oneBased + 1)
         val sizeTxt = if (size != null) String.format(" (%.1f MB)", size / (1024.0 * 1024.0)) else ""
         onLog("Playing ${ep.index}/${list.size}: ${ep.title}$sizeTxt")
 
         if (targetResume >= 10) {
             scope.launch {
-                applyPendingResumeSeek(oneBased - 1, targetResume)
+                applyPendingResumeSeek(oneBased - 1, targetResume, gen)
             }
         }
     }
 
-    private suspend fun applyPendingResumeSeek(expectedIdx: Int, targetSec: Int) {
+    private suspend fun applyPendingResumeSeek(expectedIdx: Int, targetSec: Int, expectedGen: Long) {
         val hms = MediaUtils.formatHms(targetSec)
-        for (attempt in 0 until 24) {
+        var nonLoadingAttempts = 0
+        for (attempt in 0 until 40) {
             delay(500)
-            if (currentIdx != expectedIdx || pendingResumeSec != targetSec) return
+            val valid = synchronized(lock) {
+                currentIdx == expectedIdx && pendingResumeSec == targetSec && playGeneration == expectedGen
+            }
+            if (!valid) return
+            if (synchronized(lock) { loadingEpisode }) continue
             val st = runCatching { dlna.getTransportInfo().first }.getOrNull() ?: continue
             if (st == "PLAYING") {
                 for (seekTry in 0..2) {
-                    if (currentIdx != expectedIdx || pendingResumeSec != targetSec) return
+                    val stillValid = synchronized(lock) {
+                        currentIdx == expectedIdx && pendingResumeSec == targetSec && playGeneration == expectedGen
+                    }
+                    if (!stillValid) return
                     val ok = runCatching { dlna.seek(hms) }.isSuccess
                     if (ok) {
                         synchronized(lock) {
-                            if (pendingResumeSec == targetSec) {
+                            if (pendingResumeSec == targetSec && playGeneration == expectedGen) {
+                                val now = System.currentTimeMillis()
                                 pendingResumeSec = 0
+                                seekHoldTarget = targetSec
+                                seekHoldDispatched = true
+                                seekHoldDispatchedAtMs = now
+                                seekHoldDeadlineMs = now + 15_000L
+                                seekLastTvRel = -1
+                                seekSawTransitionOrJump = false
                                 lastRelSec = targetSec
                             }
                         }
@@ -663,14 +739,23 @@ class PlaylistPlaybackController(
                     }
                     delay(1000)
                 }
-                synchronized(lock) { pendingResumeSec = 0 }
+                synchronized(lock) {
+                    if (playGeneration == expectedGen) pendingResumeSec = 0
+                }
                 return
-            } else if (st in listOf("STOPPED", "NO_MEDIA_PRESENT") && attempt > 6) {
-                synchronized(lock) { pendingResumeSec = 0 }
-                return
+            } else if (st in listOf("STOPPED", "NO_MEDIA_PRESENT")) {
+                nonLoadingAttempts += 1
+                if (nonLoadingAttempts > 16) {
+                    synchronized(lock) {
+                        if (playGeneration == expectedGen) pendingResumeSec = 0
+                    }
+                    return
+                }
             }
         }
-        synchronized(lock) { pendingResumeSec = 0 }
+        synchronized(lock) {
+            if (playGeneration == expectedGen) pendingResumeSec = 0
+        }
     }
 
     private fun queueNextAsync(nextOneBased: Int) {
@@ -712,13 +797,37 @@ class PlaylistPlaybackController(
     fun pause() = dlna.pause()
     fun resume() = dlna.play()
     fun stop() {
+        val stopSnap: PlaybackSnapshot
         synchronized(lock) {
+            playGeneration += 1L
+            loadingEpisode = false
             manualStop = true
             hasPlayed = false
+            pendingResumeSec = 0
+            seekHoldTarget = null
+            seekHoldDispatched = false
+            seekLastTvRel = -1
+            seekSawTransitionOrJump = false
+            seekJob?.cancel()
+            seekJob = null
+            lastStateName = "STOPPED"
+            stopSnap = PlaybackSnapshot(
+                state = "STOPPED",
+                status = "OK",
+                relSec = lastRelSec,
+                durSec = lastDurSec,
+                relTime = MediaUtils.formatHms(lastRelSec),
+                duration = MediaUtils.formatHms(lastDurSec),
+                currentIdx = currentIdx,
+                plId = plId,
+                isBuffering = false,
+            )
         }
+        onState(stopSnap)
         dlna.stop()
     }
     fun skipByDelta(deltaSec: Int, fallbackRel: Int, fallbackDur: Int) {
+        ensureMonitorRunning()
         val target: Int
         synchronized(lock) {
             val dur = if (lastDurSec > 0) lastDurSec else fallbackDur
@@ -731,6 +840,7 @@ class PlaylistPlaybackController(
     }
 
     fun requestSeek(targetSec: Int, debounceMs: Long = 450L) {
+        ensureMonitorRunning()
         val snap: PlaybackSnapshot
         val clamped: Int
         synchronized(lock) {
@@ -788,6 +898,15 @@ class PlaylistPlaybackController(
     fun getSubtitle(): Boolean? = dlna.getSubtitle()
 
     fun shutdown() {
+        synchronized(lock) {
+            playGeneration += 1L
+            loadingEpisode = false
+            pendingResumeSec = 0
+            seekHoldTarget = null
+            seekHoldDispatched = false
+            seekJob?.cancel()
+            seekJob = null
+        }
         monitorJob?.cancel()
         monitorJob = null
     }

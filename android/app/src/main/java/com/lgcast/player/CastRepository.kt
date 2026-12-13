@@ -143,13 +143,29 @@ class CastRepository private constructor(private val appContext: Context) {
 
     fun stopServer() {
         saveState()
+        val oldCtrl: PlaylistPlaybackController?
         synchronized(this) {
-            playbackController?.shutdown()
-            runCatching { playbackController?.stop() }
+            oldCtrl = playbackController
+            playbackController = null
+            dlnaClient = null
+            _selectedDevice.value = null
+            desiredPlaying = false
+            oldCtrl?.shutdown()
             ssap.disconnect()
             ssdpAdvertiser?.stop()
+            ssdpAdvertiser = null
             proxy.stop()
             serverStarted = false
+        }
+        _playback.value = _playback.value.copy(
+            state = "STOPPED",
+            status = "OK",
+            isBuffering = false,
+        )
+        if (oldCtrl != null) {
+            scope.launch {
+                runCatching { oldCtrl.stop() }
+            }
         }
     }
 
@@ -510,6 +526,8 @@ class CastRepository private constructor(private val appContext: Context) {
                             } else if (ctrl.episodes.isNotEmpty()) {
                                 val ep = ctrl.episodes.getOrNull(ctrl.currentIdx)
                                 val resumeSec = if (ep != null) getSavedPosition(ep.url) else 0
+                                _playingPlId.value = ctrl.plId
+                                dms.activePlId = ctrl.plId
                                 desiredPlaying = true
                                 ctrl.playEpisode(ctrl.currentIdx + 1, resumeSec)
                             } else if (getViewTab().episodes.isNotEmpty()) {

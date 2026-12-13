@@ -348,7 +348,11 @@ class MainActivity : AppCompatActivity() {
                 b.fpMeta.text = "${pTab.title} • ${ep.index}/${pTab.episodes.size}$sizeTxt"
             }
             if (snap.durSec > 0) {
-                b.fpSeekSlider.valueTo = snap.durSec.toFloat()
+                val targetTo = maxOf(snap.durSec.toFloat(), 1f)
+                if (!isSeeking && b.fpSeekSlider.value > targetTo) {
+                    b.fpSeekSlider.value = targetTo
+                }
+                b.fpSeekSlider.valueTo = targetTo
                 b.fpDurTime.text = snap.duration
             }
             if (!isSeeking) {
