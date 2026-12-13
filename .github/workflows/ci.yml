@@ -1,0 +1,58 @@
+name: Build & Verify
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Windows dependencies
+        run: python -m pip install --upgrade pip && pip install -r windows/requirements.txt
+
+      - name: Syntax check Python sources
+        run: python -m py_compile windows/cast_playlist.py windows/lg_cast_gui.py
+
+      - name: Build LG Cast Player.exe
+        shell: pwsh
+        run: ./windows/build_exe.ps1
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lg-cast-player-windows
+          path: dist/LG Cast Player.exe
+
+  android-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Make gradlew executable
+        run: chmod +x android/gradlew
+
+      - name: Build Android Debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lg-cast-player-android
+          path: android/app/build/outputs/apk/debug/app-debug.apk

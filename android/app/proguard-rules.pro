@@ -1,0 +1,1 @@
+# Keep Gson & OkHttp defaults

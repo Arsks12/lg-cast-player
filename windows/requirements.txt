@@ -1,0 +1,4 @@
+aiohttp>=3.9.0
+PySide6>=6.6.0
+# Optional (only needed when packaging LG Cast Player.exe):
+pyinstaller>=6.0.0

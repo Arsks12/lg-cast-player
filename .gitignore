@@ -1,0 +1,36 @@
+# Python / Windows
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+*.spec
+*.exe
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.keystore
+*.jks
+.idea/
+*.iml
+captures/
+.cxx/
+
+# Personal playlists / local runtime config / OS junk
+*.m3u
+*.m3u8
+lg_cast_state.json
+config.json
+.DS_Store
+Thumbs.db
+Desktop.ini

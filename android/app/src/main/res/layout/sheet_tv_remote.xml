@@ -1,0 +1,333 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@color/bg_surface"
+    android:orientation="vertical"
+    android:padding="20dp">
+
+    <View
+        android:layout_width="40dp"
+        android:layout_height="4dp"
+        android:layout_gravity="center_horizontal"
+        android:layout_marginBottom="12dp"
+        android:background="@color/border_subtle" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="TV Tracks, Subtitles &amp; Remote"
+                android:textColor="@color/fg_primary"
+                android:textSize="17sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tr_status"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="Pair once to control TV SUB / Audio menus"
+                android:textColor="@color/fg_muted"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_pair_btn"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:backgroundTint="@color/bg_card"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Pair TV"
+            android:textColor="@color/accent_cyan"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Primary Sub & Bar Actions -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:orientation="horizontal">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_cc_toggle"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="42dp"
+            android:layout_marginEnd="8dp"
+            android:layout_weight="1"
+            android:backgroundTint="@color/bg_card"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="DLNA CC: ON"
+            android:textColor="@color/accent_cyan"
+            android:textSize="12sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_open_bar"
+            android:layout_width="0dp"
+            android:layout_height="42dp"
+            android:layout_weight="1.5"
+            android:backgroundTint="@color/accent_crimson"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Open TV SUB / Track Bar"
+            android:textColor="@color/fg_primary"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Quick Keys -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_cc_key"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:backgroundTint="@color/bg_card"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="CC Key"
+            android:textColor="@color/fg_primary"
+            android:textSize="11sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_audio_key"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:backgroundTint="@color/bg_card"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Audio / SAP"
+            android:textColor="@color/fg_primary"
+            android:textSize="11sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_info_key"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:backgroundTint="@color/bg_card"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Info"
+            android:textColor="@color/fg_primary"
+            android:textSize="11sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_menu_key"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:backgroundTint="@color/bg_card"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Menu"
+            android:textColor="@color/fg_primary"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <!-- System Caption Size (SSAP) -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
+            android:text="Caption Size:"
+            android:textColor="@color/fg_muted"
+            android:textSize="12sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_size_small"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:backgroundTint="@color/bg_card"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Small"
+            android:textColor="@color/fg_primary"
+            android:textSize="11sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_size_std"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:backgroundTint="@color/bg_card"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Normal"
+            android:textColor="@color/fg_primary"
+            android:textSize="11sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_size_large"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="34dp"
+            android:layout_weight="1"
+            android:backgroundTint="@color/bg_card"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Large"
+            android:textColor="@color/fg_primary"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <!-- D-Pad Navigation for TV Media Player SUB & Audio Panels -->
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:text="Use D-Pad in LG Media Player to pick SUB (Track, Size, Color) or Audio Language:"
+        android:textColor="@color/fg_muted"
+        android:textSize="11sp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:gravity="center"
+        android:orientation="vertical">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_up"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="84dp"
+            android:layout_height="40dp"
+            android:backgroundTint="@color/bg_card"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="▲"
+            android:textColor="@color/fg_primary"
+            android:textSize="15sp" />
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/tr_left"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="84dp"
+                android:layout_height="44dp"
+                android:backgroundTint="@color/bg_card"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="◀"
+                android:textColor="@color/fg_primary"
+                android:textSize="15sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/tr_ok"
+                android:layout_width="84dp"
+                android:layout_height="44dp"
+                android:layout_marginHorizontal="8dp"
+                android:backgroundTint="@color/bg_input"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="OK"
+                android:textColor="@color/accent_cyan"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/tr_right"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="84dp"
+                android:layout_height="44dp"
+                android:backgroundTint="@color/bg_card"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="▶"
+                android:textColor="@color/fg_primary"
+                android:textSize="15sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/tr_back"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="84dp"
+                android:layout_height="40dp"
+                android:backgroundTint="@color/bg_card"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="Back"
+                android:textColor="@color/fg_muted"
+                android:textSize="12sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/tr_down"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="84dp"
+                android:layout_height="40dp"
+                android:layout_marginHorizontal="8dp"
+                android:backgroundTint="@color/bg_card"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="▼"
+                android:textColor="@color/fg_primary"
+                android:textSize="15sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/tr_exit"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="84dp"
+                android:layout_height="40dp"
+                android:backgroundTint="@color/bg_card"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="Exit"
+                android:textColor="@color/fg_muted"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>
