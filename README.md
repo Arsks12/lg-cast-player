@@ -8,7 +8,7 @@
 		<a href="#why-lg-cast-player">Why?</a> •
 		<a href="#features">Features</a> •
 		<a href="#how-it-works">How It Works</a> •
-		<a href="#install--quick-start">Install</a> •
+		<a href="#install--quick-start">Download &amp; Install</a> •
 		<a href="#options-cli--shortcuts">CLI &amp; Options</a> •
 		<a href="#technical-architecture">Technical Deep Dive</a> •
 		<a href="#repository-layout">Repo Layout</a> •
@@ -147,10 +147,17 @@ flowchart LR
 
 ## Install & Quick Start
 
+### Prebuilt Downloads (Recommended)
+Grab ready-to-run binaries directly from **[GitHub Releases](https://github.com/Arsks12/lg-cast-player/releases/latest)** (no Python, JDK, or GitHub login required):
+-   **Windows:** `LG-Cast-Player-Windows.exe` — double-click to launch.
+-   **Android:** `LG-Cast-Player-Android.apk` — install directly on Android 7.0+ (allow *Install unknown apps* if prompted).
+
+---
+
 ### 1. Windows (`windows/`)
 
-#### Option A — Standalone `.exe` (Recommended for Everyday Use)
-Build (or grab from [GitHub Actions](.github/workflows/ci.yml) CI artifacts) the single-file Windows executable:
+#### Option A — Prebuilt `.exe` or Local Build
+Download `LG-Cast-Player-Windows.exe` from **[GitHub Releases](https://github.com/Arsks12/lg-cast-player/releases/latest)**, or compile it locally from source:
 
 ```powershell
 ./windows/build_exe.ps1
@@ -193,14 +200,15 @@ python windows/cast_playlist.py "path/to/playlist.m3u" --serve-only
 -   **JDK 17**
 -   **Android SDK (API 34)** configured in `android/local.properties` (`sdk.dir=...`) or `ANDROID_HOME`
 
-#### Build & Install Debug APK
+#### Download APK or Build from Source
+Download `LG-Cast-Player-Android.apk` directly from **[GitHub Releases](https://github.com/Arsks12/lg-cast-player/releases/latest)**, or build locally from `android/`:
 
 ```powershell
 cd android
 .\gradlew.bat assembleDebug --no-daemon
 ```
 
-The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk` (also uploaded on every CI run). Install over USB/Wi-Fi ADB:
+The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. Install over USB/Wi-Fi ADB:
 
 ```powershell
 adb install -r android\app\build\outputs\apk\debug\app-debug.apk

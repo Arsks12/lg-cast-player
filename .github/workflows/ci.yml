@@ -1,10 +1,20 @@
-name: Build & Verify
+name: Build & Release
 
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag name when triggering manually"
+        required: false
+        default: "v1.0.0"
+
+permissions:
+  contents: write
 
 jobs:
   windows-build:
@@ -25,13 +35,16 @@ jobs:
 
       - name: Build LG Cast Player.exe
         shell: pwsh
-        run: ./windows/build_exe.ps1
+        run: |
+          ./windows/build_exe.ps1
+          New-Item -ItemType Directory -Force -Path release-win | Out-Null
+          Copy-Item "dist/LG Cast Player.exe" "release-win/LG-Cast-Player-Windows.exe"
 
       - name: Upload Windows EXE artifact
         uses: actions/upload-artifact@v4
         with:
           name: lg-cast-player-windows
-          path: dist/LG Cast Player.exe
+          path: release-win/LG-Cast-Player-Windows.exe
 
   android-build:
     runs-on: ubuntu-latest
@@ -51,8 +64,40 @@ jobs:
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon
 
+      - name: Prepare Android release filename
+        run: |
+          mkdir -p release-android
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-android/LG-Cast-Player-Android.apk
+
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: lg-cast-player-android
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: release-android/LG-Cast-Player-Android.apk
+
+  release:
+    needs: [ windows-build, android-build ]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows EXE artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: lg-cast-player-windows
+          path: release-assets
+
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: lg-cast-player-android
+          path: release-assets
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+          name: LG Cast Player ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+          generate_release_notes: true
+          files: |
+            release-assets/LG-Cast-Player-Windows.exe
+            release-assets/LG-Cast-Player-Android.apk
