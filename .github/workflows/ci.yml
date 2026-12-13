@@ -20,8 +20,8 @@ jobs:
       - name: Install Windows dependencies
         run: python -m pip install --upgrade pip && pip install -r windows/requirements.txt
 
-      - name: Syntax check Python sources
-        run: python -m py_compile windows/cast_playlist.py windows/lg_cast_gui.py
+      - name: Syntax check & import Python modules
+        run: python -c "import pathlib, py_compile, sys; [py_compile.compile(str(p), doraise=True) for p in sorted(pathlib.Path('windows').rglob('*.py'))]; sys.path.insert(0, 'windows'); import cast_playlist, lg_cast, lg_cast.cli, lg_cast.gui"
 
       - name: Build LG Cast Player.exe
         shell: pwsh

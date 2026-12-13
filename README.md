@@ -67,8 +67,23 @@ flowchart LR
 │   └── workflows/
 │       └── ci.yml                  # CI verification for Windows & Android builds
 ├── windows/
-│   ├── cast_playlist.py            # CLI + DLNA SOAP, SSDP, Proxy, MediaServer & SSAP engine
-│   ├── lg_cast_gui.py              # PySide6 dark-mode Windows desktop application
+│   ├── lg_cast/                    # Modular Python package (backend + Qt GUI)
+│   │   ├── __init__.py             # Public backend package exports
+│   │   ├── models.py               # Episode/DLNA/DMS dataclasses, M3U I/O, DIDL-Lite XML & time helpers
+│   │   ├── dlna.py                 # SSDP discovery & DLNA SOAP AVTransport/RenderingControl client
+│   │   ├── media_server.py         # ContentDirectory/ConnectionManager SCPD & SSDP advertiser
+│   │   ├── proxy.py                # Concurrent aiohttp Range proxy, local DMS server & GENA NOTIFY
+│   │   ├── playback.py             # PlaylistController, coalesced seek & TV state monitor
+│   │   ├── ssap.py                 # webOS SSAP WebSocket & pointer-input remote client
+│   │   ├── cli.py                  # Interactive CLI runner & argument parser
+│   │   └── gui/
+│   │       ├── __init__.py         # GUI package exports
+│   │       ├── theme.py            # Windows 11 dark QSS theme, DWM titlebar & JSON config helpers
+│   │       ├── widgets.py          # Crisp QPainter icons, ClickableSlider, ElidedLabel & signals
+│   │       ├── dialogs.py          # URL, Proxy Settings, Log Viewer & LG TV SSAP Remote dialogs
+│   │       └── main_window.py      # LGCastWindow desktop UI & playback/playlist orchestration
+│   ├── cast_playlist.py            # CLI entrypoint (wraps lg_cast.cli)
+│   ├── lg_cast_gui.py              # GUI entrypoint (wraps lg_cast.gui)
 │   ├── app_icon.ico                # App icon
 │   ├── requirements.txt            # Python dependencies
 │   └── build_exe.ps1               # PyInstaller build script -> dist/ & LG Cast Player.exe

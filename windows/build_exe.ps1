@@ -8,8 +8,10 @@ $rootDir = Split-Path -Parent $winDir
 $iconPath = Join-Path $winDir "app_icon.ico"
 Set-Location $winDir
 
-python -m py_compile cast_playlist.py lg_cast_gui.py
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Get-ChildItem -Path $winDir -Recurse -Filter *.py | ForEach-Object {
+    python -m py_compile $_.FullName
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 
 pyinstaller --noconfirm --clean --onefile --windowed `
     --name "LG Cast Player" `
