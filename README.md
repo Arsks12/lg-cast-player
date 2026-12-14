@@ -12,7 +12,8 @@
 		<a href="#options-cli--shortcuts">CLI &amp; Options</a> •
 		<a href="#technical-architecture">Technical Deep Dive</a> •
 		<a href="#repository-layout">Repo Layout</a> •
-		<a href="#faq">FAQ</a>
+		<a href="#faq">FAQ</a> •
+		<a href="CHANGELOG.md">Changelog</a>
 	</p>
 </div>
 
@@ -402,6 +403,7 @@ Served locally by both Windows and Android proxy servers on port `8765` (or fall
 │   ├── build.gradle
 │   └── gradlew / gradlew.bat
 ├── .gitignore
+├── CHANGELOG.md
 ├── CONTRIBUTING.md
 ├── LICENSE
 └── README.md
@@ -457,6 +459,12 @@ Because closing an active DLNA HTTP proxy from Android Recents would immediately
 #### Why is `LG Cast Player.exe` unable to overwrite the root EXE during rebuilds sometimes?
 
 If you already have `LG Cast Player.exe` running from the repository root while executing `./windows/build_exe.ps1`, Windows locks the executable file on disk. The script still builds the updated binary in `dist\LG Cast Player.exe`; close the running window and re-run (or copy from `dist/`) to update the root file.
+
+---
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for full release notes across `v1.0.0` – `v1.1.1`.
 
 ---
 
