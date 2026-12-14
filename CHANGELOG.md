@@ -4,6 +4,19 @@ All notable changes to **LG Cast Player** (Windows & Android) are documented in 
 
 ---
 
+## [v1.2.0] — 2026-12-14
+
+### Changed
+- **Material Design 3 Android UI Redesign:**
+  - Replaced the hamburger `DrawerLayout`, top-bar action chip clutter, overflow dump menu, and modal settings dialog with a 3-destination Material 3 `BottomNavigationView` (**Watch**, **Playlists**, **Settings**).
+  - **Watch Tab:** Compact top header with active TV & player mode status pill, collapsible search bar, modernized episode queue cards, empty-state action card, and an `ExtendedFloatingActionButton` (`+ Add`) launching the **Add Media** bottom sheet (`Network Stream URL`, `Local Video File(s)`, `Open .m3u Playlist`, `Append .m3u`).
+  - **Playlists Tab:** Live local HTTP proxy/DLNA server card, `+ New Playlist` & `Open .m3u` quick actions, playlist switcher cards, and **Recent `.m3u` Files** quick-load list.
+  - **Settings Tab:** Full-screen grouped Material 3 preference cards (`TV & Playback`, `Streaming Proxy`, `Offline Disk Cache`, `LG Developer Mode`, `Background & Diagnostics`) with immediate auto-save, live cache storage progress indicator, live Dev Mode session countdown, Battery Optimization status, and a scrollable monospace Activity Log sheet with one-tap Copy.
+  - **Docked Mini Player & TV/Mode Sheet:** Elevated floating Mini Player card anchored cleanly above the bottom navigation bar on media tabs (hidden on Settings), plus an integrated **TV & Player Mode** quick-switcher sheet with LG Media Player / Kodi toggles.
+  - **Android Version Bump:** Updated `versionCode` to `4` and `versionName` to `1.2.0` in `android/app/build.gradle`.
+
+---
+
 ## [v1.1.1] — 2026-12-14
 
 ### Added

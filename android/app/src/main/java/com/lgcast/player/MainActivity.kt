@@ -3,30 +3,34 @@ package com.lgcast.player
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.InputType
 import android.view.LayoutInflater
-import android.view.Menu
-import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import androidx.core.view.GravityCompat
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -39,11 +43,16 @@ import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.slider.Slider
 import com.lgcast.player.databinding.ActivityMainBinding
+import com.lgcast.player.databinding.SheetAddMediaBinding
 import com.lgcast.player.databinding.SheetFullPlayerBinding
+import com.lgcast.player.databinding.SheetLogsBinding
 import com.lgcast.player.databinding.SheetTvPickerBinding
 import com.lgcast.player.databinding.SheetTvRemoteBinding
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
@@ -52,9 +61,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var episodeAdapter: EpisodeAdapter
     private lateinit var playlistAdapter: PlaylistAdapter
 
+    private enum class NavTab { WATCH, PLAYLISTS, SETTINGS }
+
+    private var currentTab = NavTab.WATCH
     private var pendingAppendM3u = false
     private var pendingPlayLocal = false
     private var isSeeking = false
+    private var suppressSwitchCallbacks = false
+    private var devTimerExtraText: String? = null
+
     private var fullSheetBinding: SheetFullPlayerBinding? = null
     private var fullSheetDialog: BottomSheetDialog? = null
 
@@ -70,6 +85,7 @@ class MainActivity : AppCompatActivity() {
         if (uris.isNotEmpty()) {
             uris.forEach { takePersistable(it) }
             repo.addLocalUris(uris, playFirst = pendingPlayLocal)
+            switchTab(NavTab.WATCH)
         }
         pendingPlayLocal = false
     }
@@ -97,7 +113,6 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         repo = CastRepository.get(this)
-        setSupportActionBar(binding.toolbar)
 
         val filter = IntentFilter(CastService.ACTION_APP_EXIT)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -111,11 +126,13 @@ class MainActivity : AppCompatActivity() {
         maybePromptBatteryOptimization(force = false)
 
         setupRecyclerViews()
+        setupNavigation()
         setupListeners()
         observeFlows()
 
         repo.scanTvs()
         handleIncomingIntent(intent)
+        switchTab(NavTab.WATCH)
     }
 
     override fun onDestroy() {
@@ -126,6 +143,94 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    private fun setupNavigation() {
+        binding.bottomNav.setOnItemSelectedListener { item ->
+            when (item.itemId) {
+                R.id.nav_watch -> switchTab(NavTab.WATCH)
+                R.id.nav_playlists -> switchTab(NavTab.PLAYLISTS)
+                R.id.nav_settings -> switchTab(NavTab.SETTINGS)
+                else -> return@setOnItemSelectedListener false
+            }
+            true
+        }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (currentTab == NavTab.WATCH && binding.pageWatch.searchBarCard.visibility == View.VISIBLE) {
+                    toggleWatchSearch(show = false)
+                } else if (currentTab != NavTab.WATCH) {
+                    binding.bottomNav.selectedItemId = R.id.nav_watch
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+    }
+
+    private fun switchTab(tab: NavTab) {
+        currentTab = tab
+        binding.pageWatch.root.visibility = if (tab == NavTab.WATCH) View.VISIBLE else View.GONE
+        binding.pagePlaylists.root.visibility = if (tab == NavTab.PLAYLISTS) View.VISIBLE else View.GONE
+        binding.pageSettings.root.visibility = if (tab == NavTab.SETTINGS) View.VISIBLE else View.GONE
+
+        binding.btnTopSearch.visibility = if (tab == NavTab.WATCH) View.VISIBLE else View.GONE
+        binding.btnTopMore.visibility = if (tab == NavTab.WATCH) View.VISIBLE else View.GONE
+        binding.miniPlayerCard.visibility = if (tab == NavTab.SETTINGS) View.GONE else View.VISIBLE
+
+        if (tab != NavTab.WATCH) {
+            hideKeyboard()
+        }
+        if (tab == NavTab.PLAYLISTS) {
+            refreshRecentPlaylists()
+        } else if (tab == NavTab.SETTINGS) {
+            refreshSettingsScreen()
+            probeDevSessionStatusIfNeeded()
+            binding.pageSettings.root.post { binding.pageSettings.root.scrollTo(0, 0) }
+        }
+        updateTopBarHeader()
+    }
+
+    private fun updateTopBarHeader() {
+        val tabs = repo.playlists.value
+        val activeTab = tabs.firstOrNull { it.plId == repo.viewPlId.value } ?: tabs.firstOrNull()
+        when (currentTab) {
+            NavTab.WATCH -> {
+                binding.topTitle.text = activeTab?.title ?: "Playlist"
+                val cnt = activeTab?.episodes?.size ?: 0
+                binding.topSubtitle.text = "$cnt ${if (cnt == 1) "item" else "items"}"
+            }
+            NavTab.PLAYLISTS -> {
+                binding.topTitle.text = "Library"
+                val cnt = tabs.size
+                binding.topSubtitle.text = "$cnt ${if (cnt == 1) "playlist" else "playlists"}"
+            }
+            NavTab.SETTINGS -> {
+                binding.topTitle.text = "Settings"
+                binding.topSubtitle.text = "Proxy, cache & TV"
+            }
+        }
+    }
+
+    private fun toggleWatchSearch(show: Boolean) {
+        val card = binding.pageWatch.searchBarCard
+        if (show) {
+            card.visibility = View.VISIBLE
+            binding.pageWatch.searchInput.requestFocus()
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(binding.pageWatch.searchInput, InputMethodManager.SHOW_IMPLICIT)
+        } else {
+            binding.pageWatch.searchInput.setText("")
+            card.visibility = View.GONE
+            hideKeyboard()
+        }
+    }
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        currentFocus?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }
     }
 
     private fun requestNotifPermissionIfNeeded() {
@@ -150,7 +255,7 @@ class MainActivity : AppCompatActivity() {
             if (whitelisted) {
                 append("Standard Android Battery Optimization is already Unrestricted.\n\n")
             } else {
-                append("1. Tap 'Allow Unrestricted' to disable Android Doze killing the DLNA proxy.\n\n")
+                append("1. Tap 'Allow Unrestricted' to prevent Android Doze from killing the DLNA proxy.\n\n")
             }
             append("On Realme / OPPO / OnePlus phones, the system killer (Athena) may still stop long streams unless you also enable:\n")
             append("• App Info → Battery usage → Allow background activity\n")
@@ -212,48 +317,209 @@ class MainActivity : AppCompatActivity() {
             onMore = { ep, anchor -> showEpisodeMenu(ep, anchor) },
             getSavedSec = { url -> repo.getSavedPosition(url) },
         )
-        binding.recyclerEpisodes.layoutManager = LinearLayoutManager(this)
-        binding.recyclerEpisodes.adapter = episodeAdapter
+        binding.pageWatch.recyclerEpisodes.layoutManager = LinearLayoutManager(this)
+        binding.pageWatch.recyclerEpisodes.adapter = episodeAdapter
 
         playlistAdapter = PlaylistAdapter(
             onSelect = { tab ->
                 repo.setViewPlaylist(tab.plId)
-                binding.drawerLayout.closeDrawer(GravityCompat.START)
+                binding.bottomNav.selectedItemId = R.id.nav_watch
             },
             onMore = { tab, anchor -> showPlaylistMenu(tab, anchor) },
         )
-        binding.drawerPlaylists.layoutManager = LinearLayoutManager(this)
-        binding.drawerPlaylists.adapter = playlistAdapter
+        binding.pagePlaylists.playlistsRecycler.layoutManager = LinearLayoutManager(this)
+        binding.pagePlaylists.playlistsRecycler.adapter = playlistAdapter
     }
 
     private fun setupListeners() {
-        binding.toolbar.setNavigationOnClickListener {
-            binding.drawerLayout.openDrawer(GravityCompat.START)
+        // Top Bar
+        binding.tvPillCard.setOnClickListener { showTvPickerSheet() }
+        binding.btnTopSearch.setOnClickListener {
+            val isVisible = binding.pageWatch.searchBarCard.visibility == View.VISIBLE
+            toggleWatchSearch(show = !isVisible)
         }
-        binding.searchInput.doAfterTextChanged {
-            refreshDisplayedEpisodes()
+        binding.btnTopMore.setOnClickListener { showWatchTopMenu(it) }
+
+        // Watch Page
+        binding.pageWatch.searchInput.doAfterTextChanged { refreshDisplayedEpisodes() }
+        binding.pageWatch.searchClearBtn.setOnClickListener {
+            if (!binding.pageWatch.searchInput.text.isNullOrEmpty()) {
+                binding.pageWatch.searchInput.setText("")
+            } else {
+                toggleWatchSearch(show = false)
+            }
         }
-        binding.btnAddUrl.setOnClickListener { showUrlDialog() }
-        binding.btnAddFile.setOnClickListener {
-            pendingPlayLocal = true
-            openVideosLauncher.launch(arrayOf("video/*", "*/*"))
+        binding.pageWatch.fabAddMedia.setOnClickListener { showAddMediaSheet() }
+        binding.pageWatch.emptyAddBtn.setOnClickListener { showAddMediaSheet() }
+
+        // Playlists Page
+        binding.pagePlaylists.btnPlNew.setOnClickListener {
+            repo.createNewPlaylist()
+            binding.bottomNav.selectedItemId = R.id.nav_watch
         }
-        binding.btnOpenM3u.setOnClickListener {
+        binding.pagePlaylists.btnPlOpenM3u.setOnClickListener {
             pendingAppendM3u = false
             openM3uLauncher.launch(arrayOf("*/*"))
         }
-        binding.btnTvChip.setOnClickListener { showTvPickerSheet() }
-        binding.btnModeChip.setOnClickListener { showPlayerModeDialog() }
 
-        binding.drawerNewPl.setOnClickListener { repo.createNewPlaylist() }
-        binding.drawerOpenM3u.setOnClickListener {
-            pendingAppendM3u = false
-            openM3uLauncher.launch(arrayOf("*/*"))
-        }
+        // Settings Page
+        setupSettingsListeners()
 
+        // Mini Player
         binding.miniPlayPause.setOnClickListener { repo.togglePlayPause() }
         binding.miniNext.setOnClickListener { repo.nextEpisode() }
         binding.miniPlayerCard.setOnClickListener { showFullPlayerSheet() }
+    }
+
+    private fun setupSettingsListeners() {
+        val s = binding.pageSettings
+        s.rowSetMode.setOnClickListener { showPlayerModeDialog() }
+        s.rowSetTv.setOnClickListener { showTvPickerSheet() }
+        s.rowSetKodi.setOnClickListener { showKodiConnectionDialog() }
+        s.rowSetAutoplay.setOnClickListener { s.setAutoplaySwitch.toggle() }
+        s.setAutoplaySwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (!suppressSwitchCallbacks) {
+                patchSettings(autoplay = isChecked)
+            }
+        }
+
+        s.rowSetConns.setOnClickListener {
+            showNumericEditDialog(
+                title = "Concurrent Connections",
+                subtitle = "Number of parallel HTTP range connections (1 to 16).",
+                initial = repo.settings.connections.toString(),
+                decimal = false,
+            ) { raw ->
+                val v = raw.toIntOrNull()
+                if (v != null) patchSettings(connections = v.coerceIn(1, 16))
+            }
+        }
+        s.rowSetChunk.setOnClickListener {
+            showNumericEditDialog(
+                title = "Proxy Chunk Size (MB)",
+                subtitle = "Size of each range block fetched (e.g. 1.0, 2.0, 4.0 MB).",
+                initial = repo.settings.chunkMb.toString(),
+                decimal = true,
+            ) { raw ->
+                val v = raw.toFloatOrNull()
+                if (v != null && v > 0f) patchSettings(chunkMb = v.coerceIn(0.25f, 32f))
+            }
+        }
+        s.rowSetReadahead.setOnClickListener {
+            val presets = listOf(128, 256, 384, 512, 768, 1024)
+            val labels = presets.map { "$it MB" }.toTypedArray() + "Custom..."
+            val curIdx = presets.indexOf(repo.settings.readAheadMb).takeIf { it >= 0 } ?: 2
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Forward Read-Ahead Buffer")
+                .setSingleChoiceItems(labels, curIdx) { dlg, which ->
+                    dlg.dismiss()
+                    if (which < presets.size) {
+                        patchSettings(readAheadMb = presets[which])
+                    } else {
+                        showNumericEditDialog(
+                            title = "Custom Read-Ahead (MB)",
+                            subtitle = "Prefetch window ahead of current TV position.",
+                            initial = repo.settings.readAheadMb.toString(),
+                            decimal = false,
+                        ) { raw ->
+                            raw.toIntOrNull()?.let { patchSettings(readAheadMb = it.coerceIn(32, 4096)) }
+                        }
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        s.rowSetCacheGb.setOnClickListener {
+            val presets = listOf(0f, 2f, 5f, 10f, 20f)
+            val labels = arrayOf("OFF (0 GB)", "2.0 GB", "5.0 GB", "10.0 GB (Default)", "20.0 GB", "Custom...")
+            val curIdx = presets.indexOfFirst { kotlin.math.abs(it - repo.settings.cacheMaxGb) < 0.05f }.takeIf { it >= 0 } ?: 3
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Maximum Offline Cache Cap")
+                .setSingleChoiceItems(labels, curIdx) { dlg, which ->
+                    dlg.dismiss()
+                    if (which < presets.size) {
+                        patchSettings(cacheMaxGb = presets[which])
+                    } else {
+                        showNumericEditDialog(
+                            title = "Custom Cache Cap (GB)",
+                            subtitle = "Maximum disk space for cached stream chunks (0 disables).",
+                            initial = repo.settings.cacheMaxGb.toString(),
+                            decimal = true,
+                        ) { raw ->
+                            raw.toFloatOrNull()?.let { patchSettings(cacheMaxGb = it.coerceAtLeast(0f)) }
+                        }
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        s.rowSetAutoclean.setOnClickListener {
+            val dayChoices = listOf(0, 1, 3, 7, 14, 30)
+            val dayLabels = arrayOf(
+                "Never (manual only)",
+                "After 1 day",
+                "After 3 days",
+                "After 7 days (default)",
+                "After 14 days",
+                "After 30 days",
+            )
+            val curIdx = dayChoices.indexOf(repo.settings.cacheAutoCleanDays).takeIf { it >= 0 } ?: 3
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Auto-Clean Cache Retention")
+                .setSingleChoiceItems(dayLabels, curIdx) { dlg, which ->
+                    dlg.dismiss()
+                    patchSettings(cacheAutoCleanDays = dayChoices[which])
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        s.rowSetClearCache.setOnClickListener {
+            val st = repo.getCacheStats()
+            if (st.usedBytes <= 0L) {
+                Toast.makeText(this, "Disk cache is already empty", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Clear Offline Cache?")
+                .setMessage("Delete ${st.fileCount} cached chunks from device storage?")
+                .setPositiveButton("Clear Cache") { _, _ ->
+                    repo.clearDiskCache()
+                    refreshSettingsScreen()
+                    Toast.makeText(this, "Disk cache cleared", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        s.rowSetDevToken.setOnClickListener { showDevTokenDialog() }
+        s.rowSetDevAuto.setOnClickListener { s.setDevAutoSwitch.toggle() }
+        s.setDevAutoSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (!suppressSwitchCallbacks) {
+                patchSettings(devModeAutoRenew = isChecked)
+            }
+        }
+        s.setDevRenewBtn.setOnClickListener {
+            s.setDevRenewBtn.isEnabled = false
+            s.setDevRenewBtn.text = "Renewing..."
+            repo.renewDevModeSession(tokenOverride = repo.settings.devModeToken, force = true) { ok, msg ->
+                runOnUiThread {
+                    s.setDevRenewBtn.isEnabled = true
+                    s.setDevRenewBtn.text = "Force Renew"
+                    devTimerExtraText = if (ok) msg else "Failed"
+                    refreshSettingsScreen()
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        s.setDevSyncTvBtn.setOnClickListener {
+            repo.syncTvDevModeApp { msg ->
+                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+            }
+        }
+
+        s.rowSetBattery.setOnClickListener { maybePromptBatteryOptimization(force = true) }
+        s.rowSetLogs.setOnClickListener { showLogsSheet() }
     }
 
     private fun observeFlows() {
@@ -263,29 +529,45 @@ class MainActivity : AppCompatActivity() {
                     combine(repo.playlists, repo.viewPlId, repo.playingPlId, repo.playback) { tabs, viewId, playId, snap ->
                         Quad(tabs, viewId, playId, snap)
                     }.collect { (tabs, viewId, playId, snap) ->
-                        val activeTab = tabs.firstOrNull { it.plId == viewId } ?: tabs.first()
-                        binding.toolbar.title = activeTab.title
-                        val cnt = activeTab.episodes.size
-                        binding.toolbar.subtitle = "$cnt ${if (cnt == 1) "item" else "items"}"
-
-                        binding.drawerPlsHdr.text = "PLAYLISTS (${tabs.size})"
+                        binding.pagePlaylists.plListHdr.text = "YOUR PLAYLISTS (${tabs.size})"
                         playlistAdapter.submit(tabs, viewId, playId, snap.state)
+                        updateTopBarHeader()
                         refreshDisplayedEpisodes()
+                        refreshRecentPlaylists()
                         updateMiniAndFullPlayer(tabs, playId, snap)
                     }
                 }
                 launch {
-                    repo.selectedDevice.collect { dev ->
-                        binding.btnTvChip.text = dev?.friendlyName?.removePrefix("[LG] webOS TV ") ?: "Select TV"
+                    combine(repo.selectedDevice, repo.playerMode, repo.serverAddress) { dev, mode, addr ->
+                        Triple(dev, mode, addr)
+                    }.collect { (dev, mode, addr) ->
+                        val isKodi = mode.equals("KODI", ignoreCase = true)
+                        val shortName = dev?.friendlyName?.removePrefix("[LG] webOS TV ")?.trim()
+                        val modeTag = if (isKodi) "Kodi" else "LG"
+                        binding.tvPillText.text = if (shortName != null) "$shortName • $modeTag" else "Select TV • $modeTag"
+                        val dotColor = when {
+                            dev == null -> R.color.status_amber
+                            isKodi -> R.color.accent_cyan
+                            else -> R.color.status_green
+                        }
+                        binding.tvStatusDot.backgroundTintList = ColorStateList.valueOf(getColor(dotColor))
+
+                        binding.pagePlaylists.plServerMode.text = if (isKodi) {
+                            "Kodi Proxy & Auto-Launch Mode"
+                        } else {
+                            "Local HTTP Proxy & DLNA Server"
+                        }
+                        binding.pagePlaylists.plServerAddr.text = "http://$addr"
+
+                        updateTopBarHeader()
+                        if (currentTab == NavTab.SETTINGS) refreshSettingsScreen()
                     }
                 }
                 launch {
-                    combine(repo.serverAddress, repo.playerMode) { addr, mode -> addr to mode }.collect { (addr, mode) ->
-                        val isKodi = mode.equals("KODI", ignoreCase = true)
-                        binding.btnModeChip.text = if (isKodi) "Mode: Kodi" else "Mode: LG Player"
-                        binding.btnModeChip.setTextColor(getColor(if (isKodi) R.color.accent_cyan else R.color.fg_primary))
-                        val modeLabel = if (isKodi) "Kodi Proxy" else "LG-Cast DLNA"
-                        binding.drawerServerLbl.text = "Server: $addr • $modeLabel"
+                    repo.logs.collect { list ->
+                        if (currentTab == NavTab.SETTINGS) {
+                            binding.pageSettings.setLogsVal.text = "${list.size} diagnostic entries recorded"
+                        }
                     }
                 }
                 launch {
@@ -317,12 +599,212 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshDisplayedEpisodes() {
         val tab = repo.getViewTab()
-        val q = binding.searchInput.text?.toString()?.trim()?.lowercase().orEmpty()
+        val q = binding.pageWatch.searchInput.text?.toString()?.trim()?.lowercase().orEmpty()
         val filtered = if (q.isEmpty()) tab.episodes else tab.episodes.filter { it.title.lowercase().contains(q) }
         val snap = repo.playback.value
         val isHere = repo.playingPlId.value == tab.plId
         episodeAdapter.submit(filtered, if (isHere) snap.currentIdx else -1)
-        binding.emptyHint.visibility = if (tab.episodes.isEmpty()) View.VISIBLE else View.GONE
+        binding.pageWatch.emptyHint.visibility = if (tab.episodes.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun refreshRecentPlaylists() {
+        val container = binding.pagePlaylists.recentContainer
+        container.removeAllViews()
+        val recents = repo.settings.recentPlaylists
+        if (recents.isEmpty()) {
+            val empty = TextView(this).apply {
+                text = "Recently opened .m3u playlists will appear here."
+                setTextColor(getColor(R.color.fg_muted))
+                textSize = 13f
+                setPadding(dp(4), dp(4), dp(4), dp(8))
+            }
+            container.addView(empty)
+            return
+        }
+        for (item in recents) {
+            val card = MaterialCardView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(8) }
+                radius = dp(14).toFloat()
+                cardElevation = 0f
+                setCardBackgroundColor(getColor(R.color.bg_surface))
+                strokeColor = getColor(R.color.border_subtle)
+                strokeWidth = 1
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    loadM3uUri(Uri.parse(item.uri), append = false)
+                    binding.bottomNav.selectedItemId = R.id.nav_watch
+                }
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+            }
+            val icon = ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(12) }
+                setImageResource(R.drawable.ic_history)
+                imageTintList = ColorStateList.valueOf(getColor(R.color.fg_muted))
+            }
+            val textStack = LinearLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                orientation = LinearLayout.VERTICAL
+            }
+            textStack.addView(
+                TextView(this).apply {
+                    text = item.title
+                    setTextColor(getColor(R.color.fg_primary))
+                    textSize = 14f
+                    maxLines = 1
+                },
+            )
+            textStack.addView(
+                TextView(this).apply {
+                    text = "Tap to load playlist"
+                    setTextColor(getColor(R.color.fg_muted))
+                    textSize = 12f
+                },
+            )
+            val chevron = ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18))
+                setImageResource(R.drawable.ic_chevron_right)
+                imageTintList = ColorStateList.valueOf(getColor(R.color.fg_muted))
+            }
+            row.addView(icon)
+            row.addView(textStack)
+            row.addView(chevron)
+            card.addView(row)
+            container.addView(card)
+        }
+    }
+
+    private fun refreshSettingsScreen() {
+        val s = binding.pageSettings
+        val st = repo.settings
+
+        suppressSwitchCallbacks = true
+        try {
+            s.setModeVal.text = if (st.playerMode.equals("KODI", true)) {
+                "Kodi on LG TV (JSON-RPC + Auto-Launch)"
+            } else {
+                "LG Media Player (Built-in DLNA)"
+            }
+            val dev = repo.selectedDevice.value
+            s.setTvVal.text = if (dev != null) "${dev.friendlyName} (${dev.ip})" else "Not connected — tap to scan"
+            s.setKodiVal.text = "Port ${st.kodiPort} • User: ${st.kodiUser.ifBlank { "(none)" }}"
+            s.setAutoplaySwitch.isChecked = st.autoplay
+
+            s.setConnsVal.text = st.connections.toString()
+            s.setChunkVal.text = String.format(Locale.US, "%.1f MB", st.chunkMb)
+            s.setReadaheadVal.text = "${st.readAheadMb} MB"
+
+            val cacheStats = repo.getCacheStats()
+            val usedText = if (cacheStats.usedBytes >= 1024L * 1024L * 1024L) {
+                String.format(Locale.US, "%.2f GB", cacheStats.usedBytes / (1024.0 * 1024.0 * 1024.0))
+            } else {
+                String.format(Locale.US, "%.1f MB", cacheStats.usedBytes / (1024.0 * 1024.0))
+            }
+            val capText = if (st.cacheMaxGb <= 0f) "OFF" else String.format(Locale.US, "%.1f GB", st.cacheMaxGb)
+            s.setCacheUsedVal.text = "$usedText / $capText"
+            val pct = if (st.cacheMaxGb > 0f) {
+                ((cacheStats.usedBytes.toDouble() / (st.cacheMaxGb * 1024.0 * 1024.0 * 1024.0)) * 100.0).toInt().coerceIn(0, 100)
+            } else {
+                0
+            }
+            s.setCacheProgress.progress = pct
+            s.setCacheChunksVal.text = "${cacheStats.fileCount} cached chunks stored locally"
+            s.setCacheGbVal.text = capText
+            s.setAutocleanVal.text = when {
+                st.cacheAutoCleanDays <= 0 -> "Never"
+                st.cacheAutoCleanDays == 1 -> "1 day"
+                else -> "${st.cacheAutoCleanDays} days"
+            }
+
+            s.setDevTokenVal.text = maskToken(st.devModeToken)
+            s.setDevAutoSwitch.isChecked = st.devModeAutoRenew
+
+            val ts = st.devModeLastRenewMs
+            val timeStr = if (ts <= 0L) {
+                "Never"
+            } else {
+                val hrs = ((System.currentTimeMillis() - ts) / 3_600_000L).coerceAtLeast(0L)
+                val fmt = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(ts))
+                "$fmt (${hrs}h ago)"
+            }
+            s.setDevStatus.text = if (devTimerExtraText.isNullOrBlank()) {
+                "Last renewed: $timeStr"
+            } else {
+                "Last renewed: $timeStr • $devTimerExtraText"
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val unrestricted = pm?.isIgnoringBatteryOptimizations(packageName) == true
+                s.setBatteryVal.text = if (unrestricted) {
+                    "Unrestricted — protected from Doze sleep"
+                } else {
+                    "Battery optimization active — tap to allow unrestricted"
+                }
+            }
+            s.setLogsVal.text = "${repo.logs.value.size} diagnostic entries recorded"
+            val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "1.1.1"
+            s.setVersionFooter.text = "LG Cast Player v$ver • HTTP Range Proxy & Kodi RPC"
+        } finally {
+            suppressSwitchCallbacks = false
+        }
+    }
+
+    private fun probeDevSessionStatusIfNeeded() {
+        val tok = repo.settings.devModeToken
+        if (tok.isBlank()) return
+        repo.checkDevModeSession(tok) { ok, info ->
+            if (ok) {
+                runOnUiThread {
+                    devTimerExtraText = info
+                    if (currentTab == NavTab.SETTINGS) refreshSettingsScreen()
+                }
+            }
+        }
+    }
+
+    private fun maskToken(tok: String): String {
+        val t = tok.trim()
+        if (t.isEmpty()) return "Not configured — tap to paste token or renew script"
+        return if (t.length <= 10) "•••••• (${t.length} chars)" else "${t.take(4)}••••••••${t.takeLast(4)}"
+    }
+
+    private fun patchSettings(
+        connections: Int = repo.settings.connections,
+        chunkMb: Float = repo.settings.chunkMb,
+        autoplay: Boolean = repo.settings.autoplay,
+        cacheMaxGb: Float = repo.settings.cacheMaxGb,
+        cacheAutoCleanDays: Int = repo.settings.cacheAutoCleanDays,
+        readAheadMb: Int = repo.settings.readAheadMb,
+        playerMode: String = repo.settings.playerMode,
+        kodiPort: Int = repo.settings.kodiPort,
+        kodiUser: String = repo.settings.kodiUser,
+        kodiPass: String = repo.settings.kodiPass,
+        devModeToken: String = repo.settings.devModeToken,
+        devModeAutoRenew: Boolean = repo.settings.devModeAutoRenew,
+    ) {
+        repo.updateSettings(
+            connections = connections,
+            chunkMb = chunkMb,
+            autoplay = autoplay,
+            cacheMaxGb = cacheMaxGb,
+            cacheAutoCleanDays = cacheAutoCleanDays,
+            readAheadMb = readAheadMb,
+            playerMode = playerMode,
+            kodiPort = kodiPort,
+            kodiUser = kodiUser,
+            kodiPass = kodiPass,
+            devModeToken = devModeToken,
+            devModeAutoRenew = devModeAutoRenew,
+        )
+        refreshSettingsScreen()
     }
 
     private fun formatStateLabel(rawState: String, isBuffering: Boolean): String {
@@ -349,7 +831,7 @@ class MainActivity : AppCompatActivity() {
             binding.miniSub.text = "${pTab.title} • ${ep.index}/${pTab.episodes.size} • $stateLabel"
         } else {
             binding.miniTitle.text = "Nothing Playing"
-            binding.miniSub.text = "Tap any episode or open a URL/file"
+            binding.miniSub.text = "Tap any item or + Add"
         }
 
         if (snap.durSec > 0) {
@@ -375,7 +857,7 @@ class MainActivity : AppCompatActivity() {
             b.fpPlayPause.setImageResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play)
             if (ep != null) {
                 val cachedSize = repo.metaCache.getCached(ep.url)?.size
-                val sizeTxt = if (cachedSize != null) String.format(" • %.1f MB", cachedSize / (1024.0 * 1024.0)) else ""
+                val sizeTxt = if (cachedSize != null) String.format(Locale.US, " • %.1f MB", cachedSize / (1024.0 * 1024.0)) else ""
                 b.fpTitle.text = ep.title
                 b.fpMeta.text = "${pTab.title} • ${ep.index}/${pTab.episodes.size}$sizeTxt"
             }
@@ -395,30 +877,59 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ------------------------------------------------------------------ Menu
-    override fun onCreateOptionsMenu(menu: Menu): Boolean {
-        menuInflater.inflate(R.menu.top_menu, menu)
-        return true
-    }
-
-    override fun onOptionsItemSelected(item: MenuItem): Boolean {
-        return when (item.itemId) {
-            R.id.action_tv -> { showTvPickerSheet(); true }
-            R.id.action_save_m3u -> { triggerSaveM3u(); true }
-            R.id.action_append_m3u -> {
-                pendingAppendM3u = true
-                openM3uLauncher.launch(arrayOf("*/*"))
-                true
-            }
-            R.id.action_recent -> { showRecentDialog(); true }
-            R.id.action_settings -> { showSettingsDialog(); true }
-            R.id.action_battery -> { maybePromptBatteryOptimization(force = true); true }
-            R.id.action_logs -> { showLogsDialog(); true }
-            else -> super.onOptionsItemSelected(item)
-        }
-    }
-
     // ------------------------------------------------------------------ Bottom Sheets & Dialogs
+    private fun showAddMediaSheet() {
+        val dlg = BottomSheetDialog(this)
+        val b = SheetAddMediaBinding.inflate(layoutInflater)
+        dlg.setContentView(b.root)
+        b.addSheetTarget.text = "Adding to: ${repo.getViewTab().title}"
+
+        b.addOptUrl.setOnClickListener {
+            dlg.dismiss()
+            showUrlDialog()
+        }
+        b.addOptFile.setOnClickListener {
+            dlg.dismiss()
+            pendingPlayLocal = true
+            openVideosLauncher.launch(arrayOf("video/*", "*/*"))
+        }
+        b.addOptM3u.setOnClickListener {
+            dlg.dismiss()
+            pendingAppendM3u = false
+            openM3uLauncher.launch(arrayOf("*/*"))
+        }
+        b.addOptAppendM3u.setOnClickListener {
+            dlg.dismiss()
+            pendingAppendM3u = true
+            openM3uLauncher.launch(arrayOf("*/*"))
+        }
+        dlg.show()
+    }
+
+    private fun showWatchTopMenu(anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        popup.menu.add(0, 1, 0, "Save Playlist as .m3u...")
+        popup.menu.add(0, 2, 1, "Append .m3u to Current...")
+        popup.menu.add(0, 3, 2, "Rename Active Playlist...")
+        popup.menu.add(0, 4, 3, "Clear Items")
+        popup.menu.add(0, 5, 4, "TV Tracks & Remote")
+        popup.setOnMenuItemClickListener { item ->
+            val tab = repo.getViewTab()
+            when (item.itemId) {
+                1 -> triggerSaveM3u()
+                2 -> {
+                    pendingAppendM3u = true
+                    openM3uLauncher.launch(arrayOf("*/*"))
+                }
+                3 -> showRenamePlaylistDialog(tab)
+                4 -> repo.clearActivePlaylist()
+                5 -> showTvRemoteSheet()
+            }
+            true
+        }
+        popup.show()
+    }
+
     private fun showFullPlayerSheet() {
         val dlg = BottomSheetDialog(this)
         val b = SheetFullPlayerBinding.inflate(layoutInflater)
@@ -674,13 +1185,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showPlayerModeDialog() {
-        val modes = arrayOf("LG Media Player (Built-in DLNA)", "Kodi on LG TV (JSON-RPC + SSAP Auto-Launch)")
+        val modes = arrayOf("LG Media Player (Built-in DLNA)", "Kodi on LG TV (JSON-RPC + Auto-Launch)")
         val curIdx = if (repo.isKodiMode()) 1 else 0
         MaterialAlertDialogBuilder(this)
             .setTitle("TV Player Mode")
             .setSingleChoiceItems(modes, curIdx) { dlg, which ->
                 val targetMode = if (which == 1) "KODI" else "DLNA"
                 repo.setPlayerMode(targetMode)
+                refreshSettingsScreen()
                 Toast.makeText(
                     this,
                     if (targetMode == "KODI") "Switched to Kodi Mode" else "Switched to LG Media Player",
@@ -688,17 +1200,7 @@ class MainActivity : AppCompatActivity() {
                 ).show()
                 dlg.dismiss()
             }
-            .setNeutralButton("Test Kodi HTTP") { _, _ ->
-                repo.testKodiConnection { _, msg ->
-                    runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-                }
-            }
-            .setPositiveButton("Launch Kodi") { _, _ ->
-                repo.launchKodiOnTv { msg ->
-                    runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-                }
-            }
-            .setNegativeButton("Close", null)
+            .setNegativeButton("Cancel", null)
             .show()
     }
 
@@ -706,6 +1208,15 @@ class MainActivity : AppCompatActivity() {
         val dlg = BottomSheetDialog(this)
         val b = SheetTvPickerBinding.inflate(layoutInflater)
         dlg.setContentView(b.root)
+
+        fun refreshModeButtons(mode: String) {
+            val isKodi = mode.equals("KODI", true)
+            b.tvModeDlna.setBackgroundColor(getColor(if (!isKodi) R.color.accent_crimson_container else R.color.bg_card))
+            b.tvModeDlna.setTextColor(getColor(if (!isKodi) R.color.playing_text else R.color.fg_secondary))
+            b.tvModeKodi.setBackgroundColor(getColor(if (isKodi) R.color.accent_cyan_container else R.color.bg_card))
+            b.tvModeKodi.setTextColor(getColor(if (isKodi) R.color.accent_cyan else R.color.fg_secondary))
+            b.tvKodiActions.visibility = if (isKodi) View.VISIBLE else View.GONE
+        }
 
         fun populate() {
             b.tvListContainer.removeAllViews()
@@ -720,10 +1231,15 @@ class MainActivity : AppCompatActivity() {
             } else {
                 for (dev in list) {
                     val btn = MaterialButton(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { bottomMargin = dp(6) }
+                        cornerRadius = dp(12)
                         val selected = repo.selectedDevice.value?.avTransportUrl == dev.avTransportUrl
                         text = if (selected) "✓  ${dev.friendlyName} (${dev.ip})" else "${dev.friendlyName} (${dev.ip})"
                         setBackgroundColor(getColor(if (selected) R.color.playing_row else R.color.bg_card))
-                        setTextColor(getColor(R.color.fg_primary))
+                        setTextColor(getColor(if (selected) R.color.playing_text else R.color.fg_primary))
                         setOnClickListener {
                             repo.selectDevice(dev)
                             dlg.dismiss()
@@ -734,33 +1250,172 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        refreshModeButtons(repo.playerMode.value)
         populate()
-        val job = lifecycleScope.launch {
-            repo.devices.collect { populate() }
+
+        val devJob = lifecycleScope.launch { repo.devices.collect { populate() } }
+        val modeJob = lifecycleScope.launch { repo.playerMode.collect { refreshModeButtons(it) } }
+
+        b.tvModeDlna.setOnClickListener {
+            repo.setPlayerMode("DLNA")
+            Toast.makeText(this, "Switched to LG Media Player", Toast.LENGTH_SHORT).show()
+        }
+        b.tvModeKodi.setOnClickListener {
+            repo.setPlayerMode("KODI")
+            Toast.makeText(this, "Switched to Kodi Mode", Toast.LENGTH_SHORT).show()
+        }
+        b.tvTestKodiBtn.setOnClickListener {
+            repo.testKodiConnection { _, msg ->
+                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+            }
+        }
+        b.tvLaunchKodiBtn.setOnClickListener {
+            repo.launchKodiOnTv { msg ->
+                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+            }
         }
         b.tvScanBtn.setOnClickListener { repo.scanTvs() }
         b.tvManualIpBtn.setOnClickListener {
             dlg.dismiss()
             showManualIpDialog()
         }
-        dlg.setOnDismissListener { job.cancel() }
+        dlg.setOnDismissListener {
+            devJob.cancel()
+            modeJob.cancel()
+        }
         dlg.show()
     }
 
     private fun showManualIpDialog() {
-        val input = EditText(this).apply {
-            hint = "e.g. 10.200.200.16"
-            setText(repo.settings.lastTvIp ?: "")
-            setTextColor(getColor(R.color.fg_primary))
-        }
+        val input = makeStyledEditText("e.g. 10.200.200.16", repo.settings.lastTvIp ?: "")
         MaterialAlertDialogBuilder(this)
             .setTitle("Connect by TV IP")
-            .setView(input)
+            .setView(wrapDialogInput(input))
             .setPositiveButton("Connect") { _, _ ->
                 repo.connectByIp(input.text.toString())
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun showKodiConnectionDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val portEt = makeStyledEditText("JSON-RPC HTTP Port (default 8080)", repo.settings.kodiPort.toString()).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        val userEt = makeStyledEditText("Kodi Username (default kodi)", repo.settings.kodiUser)
+        val passEt = makeStyledEditText("Kodi Password (optional)", repo.settings.kodiPass).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        container.addView(dialogFieldLabel("Kodi Web Server Port"))
+        container.addView(portEt)
+        container.addView(dialogFieldLabel("Username"))
+        container.addView(userEt)
+        container.addView(dialogFieldLabel("Password"))
+        container.addView(passEt)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Kodi JSON-RPC Settings")
+            .setView(container)
+            .setPositiveButton("Save") { _, _ ->
+                patchSettings(
+                    kodiPort = portEt.text.toString().toIntOrNull() ?: 8080,
+                    kodiUser = userEt.text.toString().trim(),
+                    kodiPass = passEt.text.toString(),
+                )
+            }
+            .setNeutralButton("Test Kodi") { _, _ ->
+                patchSettings(
+                    kodiPort = portEt.text.toString().toIntOrNull() ?: 8080,
+                    kodiUser = userEt.text.toString().trim(),
+                    kodiPass = passEt.text.toString(),
+                )
+                repo.testKodiConnection { _, msg ->
+                    runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showDevTokenDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val helper = TextView(this).apply {
+            text = "Paste your LG session token or full webOS Dev Manager renew.sh script. Auto-extracted cleanly on save."
+            setTextColor(getColor(R.color.fg_muted))
+            textSize = 12f
+            setPadding(0, 0, 0, dp(10))
+        }
+        val tokenEt = makeStyledEditText("Session token or renew.sh text", repo.settings.devModeToken)
+        container.addView(helper)
+        container.addView(tokenEt)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle("LG Developer Mode Token")
+            .setView(container)
+            .setPositiveButton("Save") { _, _ ->
+                patchSettings(devModeToken = tokenEt.text.toString())
+                probeDevSessionStatusIfNeeded()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showNumericEditDialog(
+        title: String,
+        subtitle: String,
+        initial: String,
+        decimal: Boolean,
+        onSave: (String) -> Unit,
+    ) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val sub = TextView(this).apply {
+            text = subtitle
+            setTextColor(getColor(R.color.fg_muted))
+            textSize = 13f
+            setPadding(0, 0, 0, dp(10))
+        }
+        val input = makeStyledEditText("", initial).apply {
+            inputType = if (decimal) {
+                InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            } else {
+                InputType.TYPE_CLASS_NUMBER
+            }
+            setSelection(text.length)
+        }
+        container.addView(sub)
+        container.addView(input)
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setView(container)
+            .setPositiveButton("Save") { _, _ -> onSave(input.text.toString().trim()) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showLogsSheet() {
+        val dlg = BottomSheetDialog(this)
+        val b = SheetLogsBinding.inflate(layoutInflater)
+        dlg.setContentView(b.root)
+        val text = repo.logs.value.joinToString("\n").ifEmpty { "No logs recorded yet." }
+        b.logsText.text = text
+        b.logsScroll.post { b.logsScroll.fullScroll(View.FOCUS_DOWN) }
+        b.logsCopyBtn.setOnClickListener {
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cb?.setPrimaryClip(ClipData.newPlainText("LG Cast Logs", text))
+            Toast.makeText(this, "Copied ${repo.logs.value.size} log lines", Toast.LENGTH_SHORT).show()
+        }
+        dlg.show()
     }
 
     private fun showUrlDialog(editEp: Episode? = null) {
@@ -804,14 +1459,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showJumpDialog() {
-        val input = EditText(this).apply {
-            hint = "05:30 or 1:12:00 or seconds"
-            setText(MediaUtils.formatHms(repo.playback.value.relSec))
-            setTextColor(getColor(R.color.fg_primary))
-        }
+        val input = makeStyledEditText("05:30 or 1:12:00 or seconds", MediaUtils.formatHms(repo.playback.value.relSec))
         MaterialAlertDialogBuilder(this)
             .setTitle("Jump to Timestamp")
-            .setView(input)
+            .setView(wrapDialogInput(input))
             .setPositiveButton("Seek") { _, _ ->
                 val hms = MediaUtils.parseSeekTarget(input.text.toString())
                 if (hms == null) {
@@ -824,194 +1475,13 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun showSettingsDialog() {
-        val v = layoutInflater.inflate(R.layout.dialog_settings, null)
-        val connEt = v.findViewById<EditText>(R.id.set_conns)
-        val chunkEt = v.findViewById<EditText>(R.id.set_chunk)
-        val readAheadEt = v.findViewById<EditText>(R.id.set_read_ahead_mb)
-        val cacheGbEt = v.findViewById<EditText>(R.id.set_cache_gb)
-        val autoCleanBtn = v.findViewById<MaterialButton>(R.id.set_autoclean_btn)
-        val cacheStatusTv = v.findViewById<TextView>(R.id.set_cache_status)
-        val clearCacheBtn = v.findViewById<MaterialButton>(R.id.set_clear_cache_btn)
-        val autoSw = v.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.set_autoplay)
-        val playerModeBtn = v.findViewById<MaterialButton>(R.id.set_player_mode_btn)
-        val kodiPortEt = v.findViewById<EditText>(R.id.set_kodi_port)
-        val kodiUserEt = v.findViewById<EditText>(R.id.set_kodi_user)
-        val kodiPassEt = v.findViewById<EditText>(R.id.set_kodi_pass)
-        val devTokenEt = v.findViewById<EditText>(R.id.set_dev_token)
-        val devAutoSw = v.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.set_dev_auto_renew)
-        val devStatusTv = v.findViewById<TextView>(R.id.set_dev_status)
-        val devRenewBtn = v.findViewById<MaterialButton>(R.id.set_dev_renew_btn)
-        val devSyncTvBtn = v.findViewById<MaterialButton>(R.id.set_dev_sync_tv_btn)
-
-        connEt.setText(repo.settings.connections.toString())
-        chunkEt.setText(repo.settings.chunkMb.toString())
-        readAheadEt.setText(repo.settings.readAheadMb.toString())
-        cacheGbEt.setText(repo.settings.cacheMaxGb.toString())
-        autoSw.isChecked = repo.settings.autoplay
-        kodiPortEt.setText(repo.settings.kodiPort.toString())
-        kodiUserEt.setText(repo.settings.kodiUser)
-        kodiPassEt.setText(repo.settings.kodiPass)
-        devTokenEt.setText(repo.settings.devModeToken)
-        devAutoSw.isChecked = repo.settings.devModeAutoRenew
-
-        fun refreshDevStatusLabel(extra: String? = null) {
-            val ts = repo.settings.devModeLastRenewMs
-            val timeStr = if (ts <= 0L) {
-                "Never"
-            } else {
-                val hrs = ((System.currentTimeMillis() - ts) / 3_600_000L).coerceAtLeast(0L)
-                val fmt = java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.getDefault()).format(java.util.Date(ts))
-                "$fmt (${hrs}h ago)"
-            }
-            devStatusTv.text = if (extra.isNullOrBlank()) "Last renewed: $timeStr" else "Last renewed: $timeStr • $extra"
-        }
-        refreshDevStatusLabel()
-        if (repo.settings.devModeToken.isNotBlank()) {
-            repo.checkDevModeSession(repo.settings.devModeToken) { ok, info ->
-                if (ok) runOnUiThread { refreshDevStatusLabel(info) }
-            }
-        }
-
-        devRenewBtn.setOnClickListener {
-            val raw = devTokenEt.text.toString()
-            devRenewBtn.isEnabled = false
-            devRenewBtn.text = "Renewing..."
-            repo.renewDevModeSession(tokenOverride = raw, force = true) { ok, msg ->
-                runOnUiThread {
-                    devRenewBtn.isEnabled = true
-                    devRenewBtn.text = "Force Renew"
-                    if (ok) {
-                        devTokenEt.setText(repo.settings.devModeToken)
-                    }
-                    refreshDevStatusLabel(if (ok) msg else "Failed")
-                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-
-        devSyncTvBtn.setOnClickListener {
-            repo.syncTvDevModeApp { msg ->
-                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-            }
-        }
-
-        var chosenMode = repo.settings.playerMode
-        fun refreshModeBtn() {
-            playerModeBtn.text = if (chosenMode.equals("KODI", ignoreCase = true)) {
-                "Player: Kodi on LG TV (JSON-RPC) ▾"
-            } else {
-                "Player: LG Media Player (DLNA) ▾"
-            }
-        }
-        refreshModeBtn()
-        playerModeBtn.setOnClickListener {
-            val labels = arrayOf("LG Media Player (DLNA)", "Kodi on LG TV (JSON-RPC)")
-            val cur = if (chosenMode.equals("KODI", ignoreCase = true)) 1 else 0
-            MaterialAlertDialogBuilder(this)
-                .setTitle("TV Player Mode")
-                .setSingleChoiceItems(labels, cur) { dlg, which ->
-                    chosenMode = if (which == 1) "KODI" else "DLNA"
-                    refreshModeBtn()
-                    dlg.dismiss()
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
-        }
-
-        var chosenDays = repo.settings.cacheAutoCleanDays
-        val dayChoices = listOf(0, 1, 3, 7, 14, 30)
-        val dayLabels = arrayOf("Never (manual only)", "After 1 day", "After 3 days", "After 7 days (default)", "After 14 days", "After 30 days")
-        fun formatDaysLabel(d: Int): String = when {
-            d <= 0 -> "Auto-Clean Cache: Never ▾"
-            d == 1 -> "Auto-Clean Cache: After 1 day ▾"
-            else -> "Auto-Clean Cache: After $d days ▾"
-        }
-        autoCleanBtn.text = formatDaysLabel(chosenDays)
-
-        autoCleanBtn.setOnClickListener {
-            val curIdx = dayChoices.indexOf(chosenDays).takeIf { it >= 0 } ?: 3
-            MaterialAlertDialogBuilder(this)
-                .setTitle("Auto-Clean Cached Files")
-                .setSingleChoiceItems(dayLabels, curIdx) { dlg, which ->
-                    chosenDays = dayChoices[which]
-                    autoCleanBtn.text = formatDaysLabel(chosenDays)
-                    dlg.dismiss()
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
-        }
-
-        fun refreshCacheStatsLabel() {
-            val st = repo.getCacheStats()
-            val usedText = when {
-                st.usedBytes >= 1024L * 1024L * 1024L -> String.format("%.2f GB", st.usedBytes / (1024.0 * 1024.0 * 1024.0))
-                else -> String.format("%.1f MB", st.usedBytes / (1024.0 * 1024.0))
-            }
-            val capGb = cacheGbEt.text.toString().toFloatOrNull() ?: repo.settings.cacheMaxGb
-            val capText = if (capGb <= 0f) "OFF" else String.format("%.1f GB", capGb)
-            cacheStatusTv.text = "Cached on disk: $usedText / $capText (${st.fileCount} chunks)"
-        }
-        refreshCacheStatsLabel()
-
-        clearCacheBtn.setOnClickListener {
-            repo.clearDiskCache()
-            refreshCacheStatsLabel()
-            Toast.makeText(this, "Disk cache cleared", Toast.LENGTH_SHORT).show()
-        }
-
+    private fun showRenamePlaylistDialog(tab: PlaylistTab) {
+        val input = makeStyledEditText("Playlist name", tab.title)
         MaterialAlertDialogBuilder(this)
-            .setTitle("Streaming & Cache Settings")
-            .setView(v)
-            .setPositiveButton("Apply") { _, _ ->
-                val conns = connEt.text.toString().toIntOrNull() ?: 6
-                val chunk = chunkEt.text.toString().toFloatOrNull() ?: 2.0f
-                val readAhead = readAheadEt.text.toString().toIntOrNull() ?: 384
-                val cacheGb = cacheGbEt.text.toString().toFloatOrNull() ?: 10.0f
-                val kodiPort = kodiPortEt.text.toString().toIntOrNull() ?: 8080
-                val kodiUser = kodiUserEt.text.toString()
-                val kodiPass = kodiPassEt.text.toString()
-                repo.updateSettings(
-                    connections = conns,
-                    chunkMb = chunk,
-                    autoplay = autoSw.isChecked,
-                    cacheMaxGb = cacheGb,
-                    cacheAutoCleanDays = chosenDays,
-                    readAheadMb = readAhead,
-                    playerMode = chosenMode,
-                    kodiPort = kodiPort,
-                    kodiUser = kodiUser,
-                    kodiPass = kodiPass,
-                    devModeToken = devTokenEt.text.toString(),
-                    devModeAutoRenew = devAutoSw.isChecked,
-                )
-            }
+            .setTitle("Rename Playlist")
+            .setView(wrapDialogInput(input))
+            .setPositiveButton("Save") { _, _ -> repo.renamePlaylist(tab.plId, input.text.toString()) }
             .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showRecentDialog() {
-        val recents = repo.settings.recentPlaylists
-        if (recents.isEmpty()) {
-            Toast.makeText(this, "No recent playlists yet", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val names = recents.map { it.title }.toTypedArray()
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Recent Playlists")
-            .setItems(names) { _, which ->
-                val uri = Uri.parse(recents[which].uri)
-                loadM3uUri(uri, append = false)
-            }
-            .show()
-    }
-
-    private fun showLogsDialog() {
-        val text = repo.logs.value.joinToString("\n").ifEmpty { "No logs yet." }
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Activity Log")
-            .setMessage(text)
-            .setPositiveButton("Close", null)
             .show()
     }
 
@@ -1063,15 +1533,7 @@ class MainActivity : AppCompatActivity() {
         popup.setOnMenuItemClickListener { item ->
             repo.setViewPlaylist(tab.plId)
             when (item.itemId) {
-                1 -> {
-                    val input = EditText(this).apply { setText(tab.title) }
-                    MaterialAlertDialogBuilder(this)
-                        .setTitle("Rename Playlist")
-                        .setView(input)
-                        .setPositiveButton("Save") { _, _ -> repo.renamePlaylist(tab.plId, input.text.toString()) }
-                        .setNegativeButton("Cancel", null)
-                        .show()
-                }
+                1 -> showRenamePlaylistDialog(tab)
                 2 -> triggerSaveM3u()
                 3 -> {
                     pendingAppendM3u = true
@@ -1099,6 +1561,7 @@ class MainActivity : AppCompatActivity() {
                 repo.updateTabEpisodes(tab.plId, tab.episodes + eps)
             } else {
                 repo.addOrLoadM3u(title, uri.toString(), eps)
+                binding.bottomNav.selectedItemId = R.id.nav_watch
             }
         } catch (e: Exception) {
             Toast.makeText(this, "Error reading M3U: ${e.message}", Toast.LENGTH_LONG).show()
@@ -1126,6 +1589,33 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
+
+    // ------------------------------------------------------------------ UI Helpers
+    private fun makeStyledEditText(hintText: String, initial: String): EditText =
+        EditText(this).apply {
+            hint = hintText
+            setText(initial)
+            setTextColor(getColor(R.color.fg_primary))
+            setHintTextColor(getColor(R.color.fg_muted))
+            backgroundTintList = ColorStateList.valueOf(getColor(R.color.accent_cyan))
+        }
+
+    private fun dialogFieldLabel(label: String): TextView =
+        TextView(this).apply {
+            text = label
+            setTextColor(getColor(R.color.fg_muted))
+            textSize = 12f
+            setPadding(0, dp(8), 0, dp(2))
+        }
+
+    private fun wrapDialogInput(et: EditText): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+            addView(et)
+        }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     // ------------------------------------------------------------------ Adapters
     private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
@@ -1163,6 +1653,7 @@ class MainActivity : AppCompatActivity() {
             val ctx = h.itemView.context
             h.num.text = if (active) "▶" else ep.index.toString()
             h.num.setTextColor(ctx.getColor(if (active) R.color.playing_text else R.color.fg_muted))
+            h.num.setBackgroundColor(ctx.getColor(if (active) R.color.accent_crimson_container else R.color.bg_surface))
             h.title.text = ep.title
             h.title.setTextColor(ctx.getColor(if (active) R.color.playing_text else R.color.fg_primary))
             val src = if (ep.isLocal) "Local" else "Stream"
@@ -1170,7 +1661,9 @@ class MainActivity : AppCompatActivity() {
             val savedSec = getSavedSec(ep.url)
             val resumeTxt = if (savedSec >= 10) " • Resume ${MediaUtils.formatHms(savedSec)}" else ""
             h.meta.text = "$src • $fmt$resumeTxt"
-            h.card.setCardBackgroundColor(ctx.getColor(if (active) R.color.playing_row else R.color.bg_surface))
+            h.card.setCardBackgroundColor(ctx.getColor(if (active) R.color.playing_row else R.color.bg_card))
+            h.card.strokeColor = ctx.getColor(if (active) R.color.accent_crimson else R.color.border_subtle)
+            h.card.strokeWidth = if (active) 2 else 1
             h.itemView.setOnClickListener { onPlay(ep) }
             h.more.setOnClickListener { onMore(ep, it) }
         }
@@ -1211,10 +1704,15 @@ class MainActivity : AppCompatActivity() {
             val isViewing = tab.plId == viewId
             val isPlaying = tab.plId == playId && playState in listOf("PLAYING", "PAUSED_PLAYBACK", "LG_TRANSITIONING", "TRANSITIONING")
             h.name.text = if (isPlaying) "▶  ${tab.title}" else tab.title
-            h.count.text = "${tab.episodes.size} items"
-            h.card.setCardBackgroundColor(ctx.getColor(if (isViewing) R.color.bg_input else R.color.bg_card))
-            h.card.strokeWidth = if (isViewing) 2 else 0
-            h.card.strokeColor = ctx.getColor(R.color.accent_crimson)
+            val badge = when {
+                isPlaying -> "Playing on TV"
+                isViewing -> "Active tab"
+                else -> "Tap to view"
+            }
+            h.count.text = "${tab.episodes.size} items • $badge"
+            h.card.setCardBackgroundColor(ctx.getColor(if (isViewing) R.color.bg_card_elevated else R.color.bg_surface))
+            h.card.strokeWidth = if (isViewing) 3 else 1
+            h.card.strokeColor = ctx.getColor(if (isViewing) R.color.accent_crimson else R.color.border_subtle)
             h.itemView.setOnClickListener { onSelect(tab) }
             h.more.setOnClickListener { onMore(tab, it) }
         }

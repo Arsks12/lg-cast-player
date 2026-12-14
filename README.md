@@ -64,7 +64,7 @@ Smart TV casting tools usually fail in one of two ways: either they hand raw HTT
 -   Includes both the standalone GUI (`LG Cast Player.exe` / `lg_cast_gui.py`) and a full interactive terminal CLI (`cast_playlist.py`).
 
 ### Android App (`android/`)
--   Native Kotlin + Material 3 UI with navigation drawer for playlists, bottom TV picker sheet, full playback/seek controls, activity log dialog, and SSAP remote sheet.
+-   Native Kotlin + Material Design 3 UI with a 3-tab bottom navigation bar (**Watch**, **Playlists**, **Settings**), collapsible search bar, `+ Add` media bottom sheet, docked Mini Player, grouped preference cards with live cache gauge, TV/Mode quick switcher, activity log sheet, and SSAP remote sheet.
 -   Storage Access Framework (SAF) support for opening `.m3u` playlists and streaming local `content://` videos cleanly over the LAN proxy.
 -   **10 GB Persistent Reusable Disk Cache**: Configurable disk cache cap (`10 GB` default), customizable forward read-ahead (`384 MB` default), auto-clean retention (`7 days` default / Never / `1–30 days`), manual Clear Cache, and arbitrary-offset offline seek coverage (`readCovering`).
 -   **Persistent `CastService` Keep-Alive**: Foreground service (`lg_cast_keepalive`) holding `PARTIAL_WAKE_LOCK`, `WifiLock`, and `MulticastLock` (`stopWithTask="false"`) — survives app swipes from Recents and shuts down cleanly only from the notification **Stop & Exit** action.
@@ -79,7 +79,7 @@ Smart TV casting tools usually fail in one of two ways: either they hand raw HTT
 | **SSDP TV Discovery & Manual IP** | ✅ `239.255.255.250:1900` + `:1686` fallback | ✅ Multicast + Unicast + `:1686` concurrent probe |
 | **Android Mobile Hotspot (SoftAP)** | Connects over Wi-Fi/LAN | ✅ Prioritizes `ap*`/`swlan*`/`softap*`/`wlan*`, ignores `rmnet` |
 | **Concurrent Range Proxy** | ✅ `aiohttp` sliding window (default `6 × 2.0 MB`) | ✅ OkHttp sliding window (default `6 × 2.0 MB`) |
-| **Multi-Playlist Manager & Search** | ✅ Resizable sidebar, drag & drop, `.m3u` save/append | ✅ Navigation drawer, SAF `.m3u` & video pickers |
+| **Multi-Playlist Manager & Search** | ✅ Resizable sidebar, drag & drop, `.m3u` save/append | ✅ Playlists tab, Recents, collapsible search & SAF pickers |
 | **Live TV Folder Sync (GENA `NOTIFY`)** | ✅ Instant refresh in LG Media Player | ✅ Instant refresh in LG Media Player |
 | **Seamless Play/Pause (No Restart)** | ✅ `_play_pause_lock` + live `GetTransportInfo` | ✅ `Mutex` + live `GetTransportInfo` |
 | **Coalesced Seek (`+30s` × 3 = `+1:30`)** | ✅ `450 ms` debounce + `BUFFERING ◌` badge | ✅ Debounced `requestSeek` + spinner & normalized pills |
@@ -391,7 +391,7 @@ Served locally by both Windows and Android proxy servers on port `8765` (or fall
 │   └── build_exe.ps1               # PyInstaller build script -> dist/ & LG Cast Player.exe
 ├── android/
 │   ├── app/src/main/java/com/lgcast/player/
-│   │   ├── MainActivity.kt         # Material 3 UI, drawer, TV picker, player & remote sheets
+│   │   ├── MainActivity.kt         # Material 3 3-tab UI, Settings cards, TV picker & player sheets
 │   │   ├── CastRepository.kt       # App state, playlist/position persistence, transport & SSAP glue
 │   │   ├── CastService.kt          # Foreground service (CpuWakeLock + WifiLock + MulticastLock)
 │   │   ├── DlnaController.kt       # SSDP discovery, SOAP client, seek-hold & resume controller
@@ -464,7 +464,7 @@ If you already have `LG Cast Player.exe` running from the repository root while 
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for full release notes across `v1.0.0` – `v1.1.1`.
+See [CHANGELOG.md](CHANGELOG.md) for full release notes across `v1.0.0` – `v1.2.0`.
 
 ---
 

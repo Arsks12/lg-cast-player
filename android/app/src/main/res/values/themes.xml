@@ -3,12 +3,48 @@
     <style name="Theme.LGCastPlayer" parent="Theme.Material3.Dark.NoActionBar">
         <item name="colorPrimary">@color/accent_crimson</item>
         <item name="colorOnPrimary">@color/fg_primary</item>
+        <item name="colorPrimaryContainer">@color/accent_crimson_container</item>
+        <item name="colorOnPrimaryContainer">@color/playing_text</item>
         <item name="colorSecondary">@color/accent_cyan</item>
+        <item name="colorSecondaryContainer">@color/accent_cyan_container</item>
         <item name="colorSurface">@color/bg_surface</item>
+        <item name="colorSurfaceVariant">@color/bg_card</item>
         <item name="colorOnSurface">@color/fg_primary</item>
+        <item name="colorOnSurfaceVariant">@color/fg_muted</item>
+        <item name="colorOutline">@color/border_subtle</item>
         <item name="android:colorBackground">@color/bg_base</item>
         <item name="android:statusBarColor">@color/bg_base</item>
-        <item name="android:navigationBarColor">@color/bg_base</item>
-        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:navigationBarColor">@color/bg_surface</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.LGCast.Dialog</item>
+        <item name="bottomSheetDialogTheme">@style/ThemeOverlay.LGCast.BottomSheet</item>
+    </style>
+
+    <style name="ThemeOverlay.LGCast.Dialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="colorSurface">@color/bg_surface</item>
+        <item name="colorOnSurface">@color/fg_primary</item>
+        <item name="android:backgroundTint">@color/bg_surface</item>
+    </style>
+
+    <style name="ThemeOverlay.LGCast.BottomSheet" parent="ThemeOverlay.Material3.BottomSheetDialog">
+        <item name="bottomSheetStyle">@style/Widget.LGCast.BottomSheet</item>
+    </style>
+
+    <style name="Widget.LGCast.BottomSheet" parent="Widget.Material3.BottomSheet.Modal">
+        <item name="backgroundTint">@color/bg_surface</item>
+        <item name="shapeAppearanceOverlay">@style/ShapeAppearance.LGCast.BottomSheet</item>
+    </style>
+
+    <style name="ShapeAppearance.LGCast.BottomSheet" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSizeTopLeft">24dp</item>
+        <item name="cornerSizeTopRight">24dp</item>
+        <item name="cornerSizeBottomLeft">0dp</item>
+        <item name="cornerSizeBottomRight">0dp</item>
+    </style>
+
+    <style name="Widget.LGCast.BottomNav.Indicator" parent="Widget.Material3.BottomNavigationView.ActiveIndicator">
+        <item name="android:color">@color/accent_crimson_container</item>
+        <item name="android:width">64dp</item>
+        <item name="android:height">32dp</item>
     </style>
 </resources>
