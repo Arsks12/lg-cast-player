@@ -27,6 +27,7 @@
             android:orientation="vertical">
 
             <TextView
+                android:id="@+id/tr_title"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="TV Tracks, Subtitles &amp; Remote"
@@ -72,8 +73,13 @@
             android:layout_marginEnd="8dp"
             android:layout_weight="1"
             android:backgroundTint="@color/bg_card"
+            android:ellipsize="end"
             android:insetTop="0dp"
             android:insetBottom="0dp"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:paddingHorizontal="8dp"
+            android:singleLine="true"
             android:text="DLNA CC: ON"
             android:textColor="@color/accent_cyan"
             android:textSize="12sp" />
@@ -84,11 +90,79 @@
             android:layout_height="42dp"
             android:layout_weight="1.5"
             android:backgroundTint="@color/accent_crimson"
+            android:ellipsize="end"
             android:insetTop="0dp"
             android:insetBottom="0dp"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:paddingHorizontal="10dp"
+            android:singleLine="true"
             android:text="Open TV SUB / Track Bar"
             android:textColor="@color/fg_primary"
             android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Kodi Native Audio & Subtitle Tracks (visible in Kodi Mode) -->
+    <LinearLayout
+        android:id="@+id/tr_kodi_panel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_kodi_audio_btn"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="42dp"
+            android:text="Audio Track: Loading... ▾"
+            android:textColor="@color/fg_primary"
+            android:textSize="12sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/tr_kodi_sub_btn"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="42dp"
+            android:layout_marginTop="6dp"
+            android:text="Subtitle Track: Loading... ▾"
+            android:textColor="@color/fg_primary"
+            android:textSize="12sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/tr_kodi_launch_btn"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="1"
+                android:backgroundTint="@color/bg_card"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="Launch Kodi on TV"
+                android:textColor="@color/accent_cyan"
+                android:textSize="11sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/tr_kodi_refresh_btn"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_weight="1"
+                android:backgroundTint="@color/bg_card"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="Refresh Tracks"
+                android:textColor="@color/fg_primary"
+                android:textSize="11sp" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- Quick Keys -->
@@ -102,12 +176,17 @@
             android:id="@+id/tr_cc_key"
             style="@style/Widget.Material3.Button.TonalButton"
             android:layout_width="0dp"
-            android:layout_height="36dp"
+            android:layout_height="38dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="1"
             android:backgroundTint="@color/bg_card"
+            android:ellipsize="end"
             android:insetTop="0dp"
             android:insetBottom="0dp"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:paddingHorizontal="4dp"
+            android:singleLine="true"
             android:text="CC Key"
             android:textColor="@color/fg_primary"
             android:textSize="11sp" />
@@ -116,12 +195,17 @@
             android:id="@+id/tr_audio_key"
             style="@style/Widget.Material3.Button.TonalButton"
             android:layout_width="0dp"
-            android:layout_height="36dp"
+            android:layout_height="38dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="1"
             android:backgroundTint="@color/bg_card"
+            android:ellipsize="end"
             android:insetTop="0dp"
             android:insetBottom="0dp"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:paddingHorizontal="4dp"
+            android:singleLine="true"
             android:text="Audio / SAP"
             android:textColor="@color/fg_primary"
             android:textSize="11sp" />
@@ -130,12 +214,17 @@
             android:id="@+id/tr_info_key"
             style="@style/Widget.Material3.Button.TonalButton"
             android:layout_width="0dp"
-            android:layout_height="36dp"
+            android:layout_height="38dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="1"
             android:backgroundTint="@color/bg_card"
+            android:ellipsize="end"
             android:insetTop="0dp"
             android:insetBottom="0dp"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:paddingHorizontal="4dp"
+            android:singleLine="true"
             android:text="Info"
             android:textColor="@color/fg_primary"
             android:textSize="11sp" />
@@ -144,11 +233,16 @@
             android:id="@+id/tr_menu_key"
             style="@style/Widget.Material3.Button.TonalButton"
             android:layout_width="0dp"
-            android:layout_height="36dp"
+            android:layout_height="38dp"
             android:layout_weight="1"
             android:backgroundTint="@color/bg_card"
+            android:ellipsize="end"
             android:insetTop="0dp"
             android:insetBottom="0dp"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:paddingHorizontal="4dp"
+            android:singleLine="true"
             android:text="Menu"
             android:textColor="@color/fg_primary"
             android:textSize="11sp" />
@@ -156,6 +250,7 @@
 
     <!-- System Caption Size (SSAP) -->
     <LinearLayout
+        android:id="@+id/tr_caption_row"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="10dp"
@@ -174,12 +269,17 @@
             android:id="@+id/tr_size_small"
             style="@style/Widget.Material3.Button.TonalButton"
             android:layout_width="0dp"
-            android:layout_height="34dp"
+            android:layout_height="36dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="1"
             android:backgroundTint="@color/bg_card"
+            android:ellipsize="end"
             android:insetTop="0dp"
             android:insetBottom="0dp"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:paddingHorizontal="6dp"
+            android:singleLine="true"
             android:text="Small"
             android:textColor="@color/fg_primary"
             android:textSize="11sp" />
@@ -188,12 +288,17 @@
             android:id="@+id/tr_size_std"
             style="@style/Widget.Material3.Button.TonalButton"
             android:layout_width="0dp"
-            android:layout_height="34dp"
+            android:layout_height="36dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="1"
             android:backgroundTint="@color/bg_card"
+            android:ellipsize="end"
             android:insetTop="0dp"
             android:insetBottom="0dp"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:paddingHorizontal="6dp"
+            android:singleLine="true"
             android:text="Normal"
             android:textColor="@color/fg_primary"
             android:textSize="11sp" />
@@ -202,11 +307,16 @@
             android:id="@+id/tr_size_large"
             style="@style/Widget.Material3.Button.TonalButton"
             android:layout_width="0dp"
-            android:layout_height="34dp"
+            android:layout_height="36dp"
             android:layout_weight="1"
             android:backgroundTint="@color/bg_card"
+            android:ellipsize="end"
             android:insetTop="0dp"
             android:insetBottom="0dp"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:paddingHorizontal="6dp"
+            android:singleLine="true"
             android:text="Large"
             android:textColor="@color/fg_primary"
             android:textSize="11sp" />
@@ -214,6 +324,7 @@
 
     <!-- D-Pad Navigation for TV Media Player SUB & Audio Panels -->
     <TextView
+        android:id="@+id/tr_dpad_hint"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="12dp"

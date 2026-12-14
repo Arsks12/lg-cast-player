@@ -260,7 +260,23 @@ object SsdpDiscovery {
     }
 }
 
-class DlnaClient(val device: DlnaDevice) {
+interface TvPlayerTransport {
+    fun setAvTransportUri(uri: String, title: String, mimeType: String, size: Long? = null)
+    fun setNextAvTransportUri(uri: String, title: String, mimeType: String, size: Long? = null)
+    fun setPlaylistQueue(uris: List<String>, startZeroIdx: Int) {}
+    fun syncPlaylistQueue(uris: List<String>) {}
+    fun shouldStopBeforePlay(): Boolean = true
+    fun play()
+    fun pause()
+    fun stop()
+    fun seek(targetHms: String)
+    fun setSubtitle(enabled: Boolean)
+    fun getSubtitle(): Boolean?
+    fun getTransportInfo(): Pair<String, String>
+    fun getPositionInfo(): Triple<String, String, String>
+}
+
+class DlnaClient(val device: DlnaDevice) : TvPlayerTransport {
     companion object {
         const val AV_SERVICE = "urn:schemas-upnp-org:service:AVTransport:1"
         const val RC_SERVICE = "urn:schemas-upnp-org:service:RenderingControl:1"
@@ -313,7 +329,7 @@ class DlnaClient(val device: DlnaDevice) {
     private fun av(action: String, innerXml: String, longTimeout: Boolean = false): Element =
         soap(device.avTransportUrl, AV_SERVICE, action, innerXml, longTimeout)
 
-    fun setAvTransportUri(uri: String, title: String, mimeType: String, size: Long? = null) {
+    override fun setAvTransportUri(uri: String, title: String, mimeType: String, size: Long?) {
         val didl = DidlBuilder.wrapDidl(DidlBuilder.buildItem("0", "-1", title, uri, mimeType, size))
         av(
             "SetAVTransportURI",
@@ -324,7 +340,7 @@ class DlnaClient(val device: DlnaDevice) {
         )
     }
 
-    fun setNextAvTransportUri(uri: String, title: String, mimeType: String, size: Long? = null) {
+    override fun setNextAvTransportUri(uri: String, title: String, mimeType: String, size: Long?) {
         val didl = DidlBuilder.wrapDidl(DidlBuilder.buildItem("0", "-1", title, uri, mimeType, size))
         av(
             "SetNextAVTransportURI",
@@ -334,23 +350,23 @@ class DlnaClient(val device: DlnaDevice) {
         )
     }
 
-    fun play() {
+    override fun play() {
         av("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>", longTimeout = true)
     }
 
-    fun pause() {
+    override fun pause() {
         av("Pause", "<InstanceID>0</InstanceID>")
     }
 
-    fun stop() {
+    override fun stop() {
         av("Stop", "<InstanceID>0</InstanceID>")
     }
 
-    fun seek(targetHms: String) {
+    override fun seek(targetHms: String) {
         av("Seek", "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>${MediaUtils.xmlEscape(targetHms)}</Target>")
     }
 
-    fun getSubtitle(): Boolean? {
+    override fun getSubtitle(): Boolean? {
         val rc = device.renderingControlUrl ?: return null
         val root = soap(rc, RC_SERVICE, "X_GetSubtitle", "<InstanceID>0</InstanceID>")
         return when (tagText(root, "CurrentSubtitle")?.uppercase()) {
@@ -360,7 +376,7 @@ class DlnaClient(val device: DlnaDevice) {
         }
     }
 
-    fun setSubtitle(enabled: Boolean) {
+    override fun setSubtitle(enabled: Boolean) {
         val rc = device.renderingControlUrl ?: throw RuntimeException("RenderingControl unavailable on TV")
         val desired = if (enabled) "ON" else "OFF"
         soap(rc, RC_SERVICE, "X_SetSubtitle", "<InstanceID>0</InstanceID><DesiredSubtitle>$desired</DesiredSubtitle>")
@@ -391,12 +407,12 @@ class DlnaClient(val device: DlnaDevice) {
         soap(rc, RC_SERVICE, "SetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>$v</DesiredMute>")
     }
 
-    fun getTransportInfo(): Pair<String, String> {
+    override fun getTransportInfo(): Pair<String, String> {
         val root = av("GetTransportInfo", "<InstanceID>0</InstanceID>")
         return (tagText(root, "CurrentTransportState") ?: "UNKNOWN") to (tagText(root, "CurrentTransportStatus") ?: "UNKNOWN")
     }
 
-    fun getPositionInfo(): Triple<String, String, String> {
+    override fun getPositionInfo(): Triple<String, String, String> {
         val root = av("GetPositionInfo", "<InstanceID>0</InstanceID>")
         val rel = tagText(root, "RelTime") ?: "00:00:00"
         val dur = tagText(root, "TrackDuration") ?: "00:00:00"
@@ -412,7 +428,7 @@ class DlnaClient(val device: DlnaDevice) {
 }
 
 class PlaylistPlaybackController(
-    private val dlna: DlnaClient,
+    private val dlna: TvPlayerTransport,
     @Volatile var baseUrl: String,
     private val metaCache: UpstreamMetaCache,
     private val onState: (PlaybackSnapshot) -> Unit,
@@ -484,16 +500,23 @@ class PlaylistPlaybackController(
     }
 
     fun updatePlaylist(newEpisodes: List<Episode>, newPlId: Int) {
+        val uris: List<String>
         synchronized(lock) {
             episodes = newEpisodes.toList()
             plId = newPlId
             if (currentIdx >= episodes.size) {
                 currentIdx = maxOf(0, episodes.size - 1)
             }
+            uris = episodes.map { namedProxyUrl(it, plId) }
+        }
+        scope.launch {
+            runCatching { dlna.syncPlaylistQueue(uris) }
         }
     }
 
     fun proxyUrl(ep: Episode, pid: Int = plId): String = "$baseUrl/pl/$pid/ep/${ep.index}${ep.ext}"
+
+    fun namedProxyUrl(ep: Episode, pid: Int = plId): String = MediaUtils.namedProxyUrl(baseUrl, ep, pid)
 
     fun startMonitor() {
         if (monitorJob?.isActive == true) return
@@ -508,7 +531,7 @@ class PlaylistPlaybackController(
                     val (relTime, duration, trackUri) = dlna.getPositionInfo()
                     val relSec = MediaUtils.parseHms(relTime)
                     val durSec = MediaUtils.parseHms(duration)
-                    val uriM = Regex("(?:/pl/(\\d+))?/ep/(\\d+)(?:\\.[^/]+)?$").find(trackUri)
+                    val uriM = Regex("(?:/pl/(\\d+))?/ep/(\\d+)(?=[/.]|$)").find(trackUri)
 
                     var shouldAdvance = false
                     var syncedIdx: Int? = null
@@ -536,12 +559,16 @@ class PlaylistPlaybackController(
                         if (uriM != null && uriPl == activePl && state in listOf("PLAYING", "LG_TRANSITIONING", "TRANSITIONING", "PAUSED_PLAYBACK", "PAUSED")) {
                             val tvOneBased = uriM.groupValues[2].toIntOrNull() ?: 0
                             if (tvOneBased in 1..episodes.size && tvOneBased - 1 != currentIdx) {
+                                if (lastDurSec > 0 && lastRelSec >= maxOf(0, lastDurSec - 35)) {
+                                    prevFinishedEp = episodes.getOrNull(currentIdx)
+                                    prevFinishedDur = lastDurSec
+                                }
                                 currentIdx = tvOneBased - 1
                                 hasPlayed = true
                                 pendingResumeSec = 0
                                 seekHoldTarget = null
-                                if (relSec > 0) lastRelSec = relSec
-                                if (durSec > 0) lastDurSec = durSec
+                                lastRelSec = if (relSec > 0) relSec else 0
+                                lastDurSec = if (durSec > 0) durSec else 0
                                 syncedIdx = tvOneBased
                             }
                         }
@@ -668,15 +695,19 @@ class PlaylistPlaybackController(
         }
         onState(initSnap)
 
-        val uri = proxyUrl(ep, pid)
+        val uri = namedProxyUrl(ep, pid)
+        val queueUris = list.map { it -> namedProxyUrl(it, pid) }
         val size = metaCache.resolveSync(ep).size
 
         try {
-            try {
-                dlna.stop()
-            } catch (_: Exception) {
+            dlna.setPlaylistQueue(queueUris, oneBased - 1)
+            if (dlna.shouldStopBeforePlay()) {
+                try {
+                    dlna.stop()
+                } catch (_: Exception) {
+                }
+                delay(250)
             }
-            delay(250)
             if (synchronized(lock) { playGeneration != gen }) return@withContext
             dlna.setAvTransportUri(uri, ep.title, ep.mimeType, size)
             if (synchronized(lock) { playGeneration != gen }) return@withContext
@@ -763,7 +794,7 @@ class PlaylistPlaybackController(
         val list = episodes
         if (nextOneBased > list.size) return
         val ep = list[nextOneBased - 1]
-        val uri = proxyUrl(ep, plId)
+        val uri = namedProxyUrl(ep, plId)
         scope.launch {
             try {
                 val size = metaCache.resolveSync(ep).size

@@ -9,6 +9,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -63,6 +65,14 @@ class LgWebOsSsapClient(
     @Volatile
     private var currentIp: String? = null
 
+    @Volatile
+    private var manualDisconnect = false
+
+    @Volatile
+    private var reconnectAttempt = 0
+
+    private var reconnectJob: Job? = null
+
     private val _status = MutableStateFlow(SsapStatus())
     val status: StateFlow<SsapStatus> = _status.asStateFlow()
 
@@ -74,9 +84,26 @@ class LgWebOsSsapClient(
         if (forceRepair) prefs.edit().remove("key_$ip").apply()
 
         disconnect()
+        manualDisconnect = false
+        reconnectAttempt = 0
         currentIp = ip
         _status.value = SsapStatus(SsapState.CONNECTING, ip, "Connecting to TV ($ip)...")
         connectToEndpoint(ip, useTls = true, allowFallback = true)
+    }
+
+    private fun scheduleReconnect(ip: String) {
+        if (manualDisconnect || currentIp != ip || !hasSavedKey(ip)) return
+        if (reconnectJob?.isActive == true) return
+        val attempt = reconnectAttempt++
+        if (attempt >= 8) return
+        val delayMs = minOf(15_000L, 2_000L * (attempt + 1))
+        reconnectJob = scope.launch {
+            delay(delayMs)
+            if (!manualDisconnect && currentIp == ip && mainWs == null && hasSavedKey(ip)) {
+                _status.value = SsapStatus(SsapState.CONNECTING, ip, "Reconnecting TV remote...")
+                connectToEndpoint(ip, useTls = true, allowFallback = true)
+            }
+        }
     }
 
     private fun connectToEndpoint(ip: String, useTls: Boolean, allowFallback: Boolean) {
@@ -96,6 +123,7 @@ class LgWebOsSsapClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (mainWs === webSocket) mainWs = null
                 if (currentIp != ip) return
                 if (!opened && useTls && allowFallback && !retriedFallback) {
                     retriedFallback = true
@@ -103,16 +131,25 @@ class LgWebOsSsapClient(
                     return
                 }
                 failAllPending(t.message ?: "Connection failed")
-                _status.value = SsapStatus(
-                    SsapState.ERROR,
-                    ip,
-                    "SSAP unreachable (${t.message ?: "Enable 'LG Connect Apps' in TV Settings"})",
-                )
+                if (hasSavedKey(ip) && !manualDisconnect) {
+                    _status.value = SsapStatus(SsapState.DISCONNECTED, ip, "Reconnecting TV remote...")
+                    scheduleReconnect(ip)
+                } else {
+                    _status.value = SsapStatus(
+                        SsapState.ERROR,
+                        ip,
+                        "SSAP unreachable (${t.message ?: "Enable 'LG Connect Apps' in TV Settings"})",
+                    )
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (currentIp == ip && _status.value.state == SsapState.PAIRED) {
-                    _status.value = SsapStatus(SsapState.DISCONNECTED, ip, "TV Remote disconnected")
+                if (mainWs === webSocket) mainWs = null
+                if (currentIp == ip && !manualDisconnect) {
+                    if (_status.value.state == SsapState.PAIRED) {
+                        _status.value = SsapStatus(SsapState.DISCONNECTED, ip, "TV Remote disconnected")
+                    }
+                    scheduleReconnect(ip)
                 }
             }
         })
@@ -201,6 +238,7 @@ class LgWebOsSsapClient(
                 }
             }
             "registered" -> {
+                reconnectAttempt = 0
                 val key = payload?.get("client-key")?.asString
                 if (!key.isNullOrBlank()) {
                     prefs.edit().putString("key_$ip", key).apply()
@@ -293,6 +331,46 @@ class LgWebOsSsapClient(
         }
     }
 
+    suspend fun getForegroundAppId(): String? {
+        if (_status.value.state != SsapState.PAIRED) return null
+        val resp = request("ssap://com.webos.applicationManager/getForegroundAppInfo") ?: return null
+        return resp.getAsJsonObject("payload")?.get("appId")?.asString
+    }
+
+    suspend fun findInstalledAppId(keyword: String, fallbackId: String): String {
+        if (_status.value.state != SsapState.PAIRED) return fallbackId
+        val resp = request("ssap://com.webos.applicationManager/listLaunchPoints") ?: return fallbackId
+        val list = resp.getAsJsonObject("payload")?.getAsJsonArray("launchPoints") ?: return fallbackId
+        for (el in list) {
+            val obj = el.asJsonObject
+            val id = obj.get("id")?.asString.orEmpty()
+            val title = obj.get("title")?.asString.orEmpty()
+            if (id.contains(keyword, ignoreCase = true) || title.contains(keyword, ignoreCase = true)) {
+                if (id.isNotBlank()) return id
+            }
+        }
+        return fallbackId
+    }
+
+    suspend fun launchApp(appId: String): Result<String> {
+        if (_status.value.state != SsapState.PAIRED) {
+            return Result.failure(IllegalStateException("Pair TV Remote first"))
+        }
+        val payload = JsonObject().apply {
+            addProperty("id", appId)
+        }
+        val resp = request("ssap://system.launcher/launch", payload)
+            ?: return Result.failure(RuntimeException("TV did not respond"))
+        val type = resp.get("type")?.asString
+        val ok = resp.getAsJsonObject("payload")?.get("returnValue")?.asBoolean == true
+        return if (type == "response" && ok) {
+            Result.success("Launched $appId on TV")
+        } else {
+            val err = resp.get("error")?.asString ?: "Failed to launch $appId on TV"
+            Result.failure(RuntimeException(err))
+        }
+    }
+
     private fun failAllPending(reason: String) {
         val err = JsonObject().apply {
             addProperty("type", "error")
@@ -302,6 +380,9 @@ class LgWebOsSsapClient(
     }
 
     fun disconnect() {
+        manualDisconnect = true
+        reconnectJob?.cancel()
+        reconnectJob = null
         currentIp = null
         runCatching { pointerWs?.close(1000, "disconnect") }
         pointerWs = null
@@ -328,6 +409,7 @@ class LgWebOsSsapClient(
             return OkHttpClient.Builder()
                 .sslSocketFactory(ssl.socketFactory, trustAll[0] as X509TrustManager)
                 .hostnameVerifier { _, _ -> true }
+                .pingInterval(20, TimeUnit.SECONDS)
                 .connectTimeout(4, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
                 .build()

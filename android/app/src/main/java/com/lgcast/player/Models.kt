@@ -62,14 +62,69 @@ data class SavedPosition(
 )
 
 data class AppSettings(
+    var schemaVersion: Int = 4,
     var connections: Int = 6,
     var chunkMb: Float = 2.0f,
     var autoplay: Boolean = true,
+    var cacheMaxGb: Float = 10.0f,
+    var cacheAutoCleanDays: Int = 7,
+    var readAheadMb: Int = 384,
+    var playerMode: String = "DLNA", // "DLNA" or "KODI"
+    var kodiPort: Int = 8080,
+    var kodiUser: String = "kodi",
+    var kodiPass: String = "",
     var lastTvIp: String? = null,
     var lastPlIndex: Int = 0,
     var lastEpIndex: Int = 0,
     var positions: MutableMap<String, SavedPosition> = mutableMapOf(),
     var recentPlaylists: MutableList<RecentItem> = mutableListOf(),
+)
+
+data class KodiAudioTrack(
+    val index: Int,
+    val name: String,
+    val language: String,
+    val codec: String,
+    val channels: Int,
+) {
+    fun displayLabel(): String {
+        val parts = mutableListOf<String>()
+        if (name.isNotBlank()) parts += name else parts += "Track ${index + 1}"
+        if (language.isNotBlank() && !name.contains(language, ignoreCase = true)) parts += "[${language.uppercase()}]"
+        val meta = buildString {
+            if (codec.isNotBlank()) append(codec.uppercase())
+            if (channels > 0) {
+                if (isNotEmpty()) append(" ")
+                append("${channels}ch")
+            }
+        }
+        if (meta.isNotBlank()) parts += "($meta)"
+        return parts.joinToString(" ")
+    }
+}
+
+data class KodiSubtitleTrack(
+    val index: Int,
+    val name: String,
+    val language: String,
+    val isForced: Boolean,
+    val isDefault: Boolean,
+) {
+    fun displayLabel(): String {
+        val parts = mutableListOf<String>()
+        if (name.isNotBlank()) parts += name else parts += "Subtitle ${index + 1}"
+        if (language.isNotBlank() && !name.contains(language, ignoreCase = true)) parts += "[${language.uppercase()}]"
+        if (isForced) parts += "(Forced)"
+        return parts.joinToString(" ")
+    }
+}
+
+data class KodiTrackState(
+    val audioTracks: List<KodiAudioTrack>,
+    val activeAudioIdx: Int,
+    val subtitleTracks: List<KodiSubtitleTrack>,
+    val activeSubIdx: Int,
+    val subtitleEnabled: Boolean,
 )
 
 data class RecentItem(
@@ -80,6 +135,13 @@ data class RecentItem(
 object MediaUtils {
     const val USER_AGENT = "Mozilla/5.0"
     const val DLNA_FLAGS = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+
+    fun namedProxyUrl(baseUrl: String, ep: Episode, plId: Int): String {
+        val raw = ep.title.replace(Regex("[\\\\/:*?\"<>|\\r\\n]+"), " ").trim().ifEmpty { "Episode ${ep.index}" }
+        val file = if (raw.endsWith(ep.ext, ignoreCase = true)) raw else "$raw${ep.ext}"
+        val encoded = java.net.URLEncoder.encode(file, "UTF-8").replace("+", "%20")
+        return "$baseUrl/pl/$plId/ep/${ep.index}/$encoded"
+    }
 
     val MIME_BY_EXT = mapOf(
         ".mkv" to "video/x-matroska",

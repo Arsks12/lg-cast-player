@@ -1,6 +1,7 @@
 """LG Cast Player — Windows core package for DLNA casting, concurrent proxy streaming, and webOS SSAP control."""
 
 from .dlna import DLNAClient, discover_renderers, fetch_device_info
+from .kodi import KodiClient
 from .media_server import CDS_SCPD_XML, CMS_SCPD_XML, MediaServerConfig, SSDPAdvertiser
 from .models import (
     DLNA_FLAGS,
@@ -46,6 +47,7 @@ __all__ = [
     "DLNADevice",
     "DLNA_FLAGS",
     "Episode",
+    "KodiClient",
     "MIME_BY_EXT",
     "MediaServerConfig",
     "PlaylistController",

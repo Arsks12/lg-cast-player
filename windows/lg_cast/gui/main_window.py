@@ -42,6 +42,7 @@ from .. import (
     DLNAClient,
     DLNADevice,
     Episode,
+    KodiClient,
     MediaServerConfig,
     PlaylistController,
     PlaylistGroup,
@@ -92,6 +93,11 @@ class LGCastWindow(QMainWindow):
         self.connections = int(self.config.get("connections", 6))
         self.chunk_mb = float(self.config.get("chunk_mb", 2.0))
         self.autoplay = bool(self.config.get("autoplay", True))
+        raw_mode = str(self.config.get("player_mode") or "DLNA").upper()
+        self.player_mode = raw_mode if raw_mode in ("DLNA", "KODI") else "DLNA"
+        self.kodi_port = int(self.config.get("kodi_port") or 8080)
+        self.kodi_user = str(self.config.get("kodi_user") if self.config.get("kodi_user") is not None else "kodi")
+        self.kodi_pass = str(self.config.get("kodi_pass") or "")
         self.recent_playlists: list[str] = [
             p for p in self.config.get("recent_playlists", []) if isinstance(p, str) and Path(p).is_file()
         ][:8]
@@ -110,6 +116,7 @@ class LGCastWindow(QMainWindow):
         self.advertiser: SSDPAdvertiser | None = None
         self.ctrl: PlaylistController | None = None
         self.dlna: DLNAClient | None = None
+        self.kodi: KodiClient | None = None
 
         self.current_state = "STOPPED"
         self.current_dur_sec = 0
@@ -137,6 +144,7 @@ class LGCastWindow(QMainWindow):
         self.signals.ssap_status.connect(self._on_ssap_status)
         self.signals.progress_updated.connect(self._on_progress_updated)
         self.signals.log_msg.connect(self._append_log)
+        self.signals.play_error.connect(self._on_play_error)
         self.signals.url_probed.connect(self._on_url_probed)
         self.signals.tree_refresh.connect(self._refresh_tree)
 
@@ -155,6 +163,9 @@ class LGCastWindow(QMainWindow):
         self.scan_tvs()
 
     # ------------------------------------------------------------------ Properties
+    def is_kodi_mode(self) -> bool:
+        return self.player_mode == "KODI"
+
     def _tab_by_id(self, pl_id: int | None) -> PlaylistTab | None:
         if pl_id is None:
             return None
@@ -291,6 +302,25 @@ class LGCastWindow(QMainWindow):
         self.tv_combo.addItem("Scanning for LG TV...")
         self.tv_combo.currentIndexChanged.connect(self._on_tv_selected)
         tv_lay.addWidget(self.tv_combo)
+
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(6)
+        mode_lbl = QLabel("Player:")
+        mode_lbl.setObjectName("Subtle")
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("LG Media Player", "DLNA")
+        self.mode_combo.addItem("Kodi (webOS)", "KODI")
+        self.mode_combo.setCurrentIndex(1 if self.is_kodi_mode() else 0)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_combo_changed)
+        self.launch_kodi_btn = QPushButton("Launch")
+        self.launch_kodi_btn.setObjectName("GhostBtn")
+        self.launch_kodi_btn.setToolTip("Launch Kodi on LG TV via SSAP")
+        self.launch_kodi_btn.clicked.connect(self.launch_kodi_on_tv)
+        self.launch_kodi_btn.setVisible(self.is_kodi_mode())
+        mode_row.addWidget(mode_lbl)
+        mode_row.addWidget(self.mode_combo, stretch=1)
+        mode_row.addWidget(self.launch_kodi_btn)
+        tv_lay.addLayout(mode_row)
         sb_layout.addWidget(tv_card)
 
         # Quick Play Buttons
@@ -680,7 +710,8 @@ class LGCastWindow(QMainWindow):
         self.advertiser = SSDPAdvertiser(self.dms, lan_ip)
         self.advertiser.start()
 
-        self.dms_lbl.setText(f"DLNA Server: {lan_ip}:{actual_port}  •  LG-Cast")
+        mode_tag = "Kodi Proxy" if self.is_kodi_mode() else "LG-Cast"
+        self.dms_lbl.setText(f"Server: {lan_ip}:{actual_port}  •  {mode_tag}")
         self.log(f"Media Server ready at {self.base_url}")
 
     def _sync_playlist_to_backend(self) -> None:
@@ -765,7 +796,8 @@ class LGCastWindow(QMainWindow):
 
         self.pl_title_lbl.setText(self.playlist_title)
         n = len(self.episodes)
-        self.pl_sub_lbl.setText(f"{n} {'item' if n == 1 else 'items'}  •  Shared to LG TV Media Player under 'LG-Cast'")
+        target_txt = "Kodi on LG TV (JSON-RPC + Proxy)" if self.is_kodi_mode() else "Shared to LG TV Media Player under 'LG-Cast'"
+        self.pl_sub_lbl.setText(f"{n} {'item' if n == 1 else 'items'}  •  {target_txt}")
 
     def _update_tree_highlight(self) -> None:
         cur_idx = self.ctrl.current_idx if self.ctrl else -1
@@ -833,6 +865,10 @@ class LGCastWindow(QMainWindow):
                 "connections": self.connections,
                 "chunk_mb": self.chunk_mb,
                 "autoplay": self.autoplay,
+                "player_mode": self.player_mode,
+                "kodi_port": self.kodi_port,
+                "kodi_user": self.kodi_user,
+                "kodi_pass": self.kodi_pass,
                 "last_tv_ip": self.selected_device.ip if self.selected_device else self.config.get("last_tv_ip"),
                 "ssap_keys": self.ssap_keys,
                 "last_pl_idx": last_pl_idx,
@@ -956,6 +992,10 @@ class LGCastWindow(QMainWindow):
                 dev = fetch_device_info(f"http://{ip}:1686/", ip)
                 if dev:
                     devs = [dev]
+            if not devs and self.is_kodi_mode():
+                kc = KodiClient(ip, self.kodi_port, self.kodi_user, self.kodi_pass)
+                label = "Kodi on LG" if kc.ping(timeout=1.5) else "LG / Kodi"
+                devs = [DLNADevice(ip=ip, friendly_name=f"{label} ({ip})", manufacturer="Kodi", location="", av_transport_url="", rendering_control_url=None)]
             self.signals.tvs_discovered.emit(devs)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -981,16 +1021,44 @@ class LGCastWindow(QMainWindow):
         if idx < 0 or idx >= len(self.devices):
             return
         dev = self.devices[idx]
-        if self.selected_device and self.selected_device.av_transport_url == dev.av_transport_url:
+        if (
+            self.selected_device
+            and self.selected_device.ip == dev.ip
+            and self.selected_device.av_transport_url == dev.av_transport_url
+            and self.ctrl is not None
+        ):
             return
         self.selected_device = dev
-        self.dlna = DLNAClient(dev)
+        self._rebuild_controller(dev, stop_previous=False)
+        self._save_config()
+        mode_lbl = "Kodi Mode" if self.is_kodi_mode() else "LG Media Player Mode"
+        self.log(f"Connected to {dev.friendly_name} ({dev.ip}) • {mode_lbl}")
+        if dev.ip in self.ssap_keys:
+            self.ssap.connect(dev.ip)
+        threading.Thread(target=self._fetch_tv_volume, daemon=True).start()
+
+    def _rebuild_controller(self, dev: DLNADevice, stop_previous: bool = False) -> None:
         if self.ctrl:
-            self.ctrl.shutdown()
+            old_ctrl = self.ctrl
+            old_ctrl.shutdown()
+            if stop_previous:
+                threading.Thread(target=lambda c=old_ctrl: self._safe_run(c.stop, "Switched player mode"), daemon=True).start()
+
+        self.dlna = DLNAClient(dev) if dev.av_transport_url else None
+        self.kodi = KodiClient(
+            ip=dev.ip,
+            port=self.kodi_port,
+            username=self.kodi_user,
+            password=self.kodi_pass,
+            ensure_running=self._ensure_kodi_running_sync,
+            on_log=self.log,
+        )
+        transport = self.kodi if (self.is_kodi_mode() or self.dlna is None) else self.dlna
+
         ptab = self._tab_by_id(self.playing_pl_id) or self._view_tab()
         self.ctrl = PlaylistController(
             episodes=ptab.episodes,
-            dlna=self.dlna,
+            dlna=transport,  # type: ignore[arg-type]
             base_url=self.base_url,
             meta_cache=self.meta_cache,
             autoplay=self.autoplay,
@@ -1001,22 +1069,178 @@ class LGCastWindow(QMainWindow):
         if self.playing_pl_id == ptab.pl_id and ptab.episodes:
             self.ctrl.set_initial_index(self._restored_ep_idx)
         self.ctrl.start_monitor()
+
+    def _on_mode_combo_changed(self, idx: int) -> None:
+        mode = self.mode_combo.itemData(idx) or "DLNA"
+        self._set_player_mode(str(mode))
+
+    def _set_player_mode(self, mode: str) -> None:
+        norm = "KODI" if str(mode).upper() == "KODI" else "DLNA"
+        if norm == self.player_mode:
+            return
+        self.player_mode = norm
+        self.mode_combo.blockSignals(True)
+        self.mode_combo.setCurrentIndex(1 if self.is_kodi_mode() else 0)
+        self.mode_combo.blockSignals(False)
+        self.launch_kodi_btn.setVisible(self.is_kodi_mode())
+        if self.base_url:
+            host_part = self.base_url.replace("http://", "")
+            mode_tag = "Kodi Proxy" if self.is_kodi_mode() else "LG-Cast"
+            self.dms_lbl.setText(f"Server: {host_part}  •  {mode_tag}")
+        self._refresh_tree()
+        if self.selected_device is not None:
+            self._rebuild_controller(self.selected_device, stop_previous=True)
         self._save_config()
-        self.log(f"Connected to {dev.friendly_name} ({dev.ip})")
-        if dev.ip in self.ssap_keys:
-            self.ssap.connect(dev.ip)
-        threading.Thread(target=self._fetch_tv_volume, daemon=True).start()
+        self.log("Switched Player Mode → Kodi on LG TV" if self.is_kodi_mode() else "Switched Player Mode → LG Media Player (DLNA)")
+
+    def _ensure_kodi_running_sync(self) -> None:
+        if not self.selected_device:
+            return
+        ip = self.selected_device.ip
+        self.log(f"Kodi HTTP ({ip}:{self.kodi_port}) unreachable — launching Kodi on TV...")
+        if self.ssap.state != "PAIRED" and ip in self.ssap_keys:
+            self.ssap.connect(ip)
+            for _ in range(15):
+                if self.ssap.state == "PAIRED":
+                    break
+                time.sleep(0.25)
+        if self.ssap.state != "PAIRED":
+            self.log("Pair TV Remote once to auto-launch Kodi, or open Kodi manually on TV.")
+            return
+        fg_ev = threading.Event()
+        fg_app = [""]
+
+        def _fg_cb(app_id) -> None:
+            fg_app[0] = str(app_id or "")
+            fg_ev.set()
+
+        self.ssap.get_foreground_app_id(_fg_cb)
+        fg_ev.wait(timeout=3.0)
+        if "kodi" in fg_app[0].lower():
+            self.log(f"Kodi ({fg_app[0]}) is already open on TV, but HTTP port {self.kodi_port} refused connection.")
+            return
+        done_ev = threading.Event()
+        res_ok = [False]
+
+        def _cb(ok: bool, msg: str) -> None:
+            res_ok[0] = ok
+            self.log(msg)
+            done_ev.set()
+
+        self.ssap.launch_app_matching("kodi", "org.xbmc.kodi", cb=_cb)
+        done_ev.wait(timeout=5.0)
+        if not res_ok[0] or not self.kodi:
+            return
+        for _ in range(24):
+            time.sleep(0.5)
+            if self.kodi.ping():
+                time.sleep(0.5)
+                self.log("Kodi ready on TV.")
+                return
+
+    def launch_kodi_on_tv(self) -> None:
+        if not self._ensure_tv():
+            return
+        assert self.selected_device is not None
+        if self.ssap.state != "PAIRED":
+            self.ssap.connect(self.selected_device.ip)
+            self.log("Pairing TV Remote first — click Accept on TV screen, then click Launch again.")
+            return
+
+        def _cb(ok: bool, msg: str) -> None:
+            self.log(msg)
+            self.signals.toast_msg.emit(msg)
+
+        self.ssap.launch_app_matching("kodi", "org.xbmc.kodi", cb=_cb)
+
+    def test_kodi_connection(self, port: int, user: str, password: str) -> tuple[bool, str]:
+        if not self.selected_device:
+            return False, "Select or connect to your LG TV IP first."
+        kc = KodiClient(self.selected_device.ip, port, user, password)
+        try:
+            if kc.ping(timeout=2.0):
+                return True, f"Connected to Kodi JSON-RPC at {self.selected_device.ip}:{port}!"
+            return (
+                False,
+                f"No response at {self.selected_device.ip}:{port}.\nOpen Kodi on TV → Settings → Services → Control → enable 'Allow remote control via HTTP'.",
+            )
+        except Exception as exc:
+            return False, str(exc)
+
+    def refresh_kodi_tracks(self) -> None:
+        kc = self.kodi
+        if not kc:
+            self.signals.kodi_tracks_updated.emit(None)
+            return
+
+        def _worker() -> None:
+            try:
+                st = kc.get_tracks()
+            except Exception:
+                st = None
+            self.signals.kodi_tracks_updated.emit(st)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def select_kodi_audio_track(self, index: int) -> None:
+        kc = self.kodi
+        if not kc:
+            return
+
+        def _worker() -> None:
+            try:
+                kc.set_audio_stream(index)
+                self.log(f"Switched Kodi audio track #{index}")
+                self.signals.toast_msg.emit(f"Switched Kodi audio track #{index}")
+                self.signals.kodi_tracks_updated.emit(kc.get_tracks())
+            except Exception as exc:
+                msg = f"Audio switch error: {exc}"
+                self.log(msg)
+                self.signals.toast_msg.emit(msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def select_kodi_subtitle_track(self, index: int) -> None:
+        kc = self.kodi
+        if not kc:
+            return
+
+        def _worker() -> None:
+            try:
+                kc.set_subtitle_track(index)
+                self.signals.subtitle_synced.emit(True)
+                self.log(f"Switched Kodi subtitle track #{index}")
+                self.signals.toast_msg.emit(f"Switched Kodi subtitle track #{index}")
+                self.signals.kodi_tracks_updated.emit(kc.get_tracks())
+            except Exception as exc:
+                msg = f"Subtitle switch error: {exc}"
+                self.log(msg)
+                self.signals.toast_msg.emit(msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _send_kodi_input(self, action: str) -> None:
+        kc = self.kodi
+        if not kc:
+            return
+        threading.Thread(target=lambda: self._safe_run(lambda: kc.send_input(action), f"Kodi key: {action}"), daemon=True).start()
 
     def _fetch_tv_volume(self) -> None:
-        if not self.dlna:
-            return
         try:
-            vol = self.dlna.get_volume()
-            muted = self.dlna.get_mute()
-            self.signals.volume_updated.emit(vol, muted)
-            sub = self.dlna.get_subtitle()
-            if sub is not None:
-                self.signals.subtitle_synced.emit(sub)
+            if self.dlna:
+                vol = self.dlna.get_volume()
+                muted = self.dlna.get_mute()
+                self.signals.volume_updated.emit(vol, muted)
+                sub = self.dlna.get_subtitle()
+                if sub is not None:
+                    self.signals.subtitle_synced.emit(sub)
+            elif self.kodi and self.kodi.ping(timeout=1.2):
+                vol = self.kodi.get_volume()
+                muted = self.kodi.get_mute()
+                self.signals.volume_updated.emit(vol, muted)
+                sub = self.kodi.get_subtitle()
+                if sub is not None:
+                    self.signals.subtitle_synced.emit(sub)
         except Exception:
             pass
 
@@ -1274,7 +1498,7 @@ class LGCastWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Playback
     def _ensure_tv(self) -> bool:
-        if not self.ctrl or not self.dlna:
+        if not self.ctrl or (not self.dlna and not self.kodi):
             QMessageBox.warning(self, "No TV Connected", "Please select or scan for your LG TV first.")
             return False
         return True
@@ -1341,7 +1565,10 @@ class LGCastWindow(QMainWindow):
                 self.ctrl.play_episode(one_based, resume_sec=resume_sec)
                 self.signals.tree_refresh.emit()
             except Exception as exc:
-                self.log(f"Play error: {exc}")
+                self._desired_playing = False
+                msg = str(exc) or "Playback failed"
+                self.log(f"Play error: {msg}")
+                self.signals.play_error.emit(msg)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1456,7 +1683,9 @@ class LGCastWindow(QMainWindow):
         if not self._ensure_tv():
             return
         vol = self.vol_slider.value()
-        threading.Thread(target=lambda: self._safe_run(lambda: self.dlna.set_volume(vol), f"Volume: {vol}%"), daemon=True).start()
+        target = self.dlna or self.kodi
+        assert target is not None
+        threading.Thread(target=lambda: self._safe_run(lambda: target.set_volume(vol), f"Volume: {vol}%"), daemon=True).start()
 
     def _cmd_toggle_mute(self) -> None:
         if not self._ensure_tv():
@@ -1464,8 +1693,10 @@ class LGCastWindow(QMainWindow):
         new_mute = not self.is_muted
         self.is_muted = new_mute
         self.mute_btn.setIcon(make_icon("mute" if new_mute else "volume", "#f59e0b" if new_mute else "#cbd5e1", 16))
+        target = self.dlna or self.kodi
+        assert target is not None
         threading.Thread(
-            target=lambda: self._safe_run(lambda: self.dlna.set_mute(new_mute), "Muted" if new_mute else "Unmuted"),
+            target=lambda: self._safe_run(lambda: target.set_mute(new_mute), "Muted" if new_mute else "Unmuted"),
             daemon=True,
         ).start()
 
@@ -1491,17 +1722,43 @@ class LGCastWindow(QMainWindow):
             self.ctrl.autoplay = self.autoplay
         self._save_config()
 
-    def apply_settings(self, connections: int, chunk_mb: float, autoplay: bool) -> None:
+    def apply_settings(
+        self,
+        connections: int,
+        chunk_mb: float,
+        autoplay: bool,
+        player_mode: str | None = None,
+        kodi_port: int | None = None,
+        kodi_user: str | None = None,
+        kodi_pass: str | None = None,
+    ) -> None:
         self.connections = connections
         self.chunk_mb = chunk_mb
         self.autoplay = autoplay
         self.autoplay_act.setChecked(autoplay)
+        if kodi_port is not None:
+            self.kodi_port = max(1, min(65535, int(kodi_port)))
+        if kodi_user is not None:
+            self.kodi_user = kodi_user.strip() or "kodi"
+        if kodi_pass is not None:
+            self.kodi_pass = kodi_pass
+        if self.kodi:
+            self.kodi.update_credentials(self.kodi_port, self.kodi_user, self.kodi_pass)
         if self.ctrl:
             self.ctrl.autoplay = autoplay
         if self.proxy_app:
             self.proxy_app.set_concurrency(connections, int(chunk_mb * 1024 * 1024))
-        self._save_config()
-        self.log(f"Settings updated: {connections} connections, {chunk_mb:.1f} MB chunks")
+        if player_mode is not None and player_mode != self.player_mode:
+            self._set_player_mode(player_mode)
+        else:
+            self._save_config()
+        self.log(f"Settings updated: {self.player_mode}, {connections} connections, {chunk_mb:.1f} MB chunks")
+
+    def _on_play_error(self, msg: str) -> None:
+        self.state_badge.setText("STOPPED")
+        self.state_badge.setStyleSheet("background-color: #1f2738; color: #94a3b8; border-radius: 5px; padding: 2px 8px; font-size: 10px; font-weight: 700;")
+        self.play_btn.setIcon(make_icon("play", "#ffffff", 18))
+        QMessageBox.warning(self, "Playback Error", msg)
 
     def _safe_run(self, fn, ok_msg: str) -> None:
         try:

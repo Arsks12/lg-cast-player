@@ -29,7 +29,8 @@
 | **Open multiple playlists and see them live on your TV.** Every tab appears immediately inside LG TV's built-in *Media Player* under **LG-Cast**. | **Multi-container UPnP `ContentDirectory:1` + GENA `NOTIFY`.** Advertises folders (`pl-<id>`) via `SSDPAdvertiser` and pushes `SystemUpdateID` / `ContainerUpdateIDs` XML events to subscribed TV renderers on every playlist edit. |
 | **Pick up right where you left off.** Remembers your last watched episode and timestamp even after closing the app or turning off the TV. | **Persistent per-URL resume state & auto-seek.** Stores `{rel, dur, ts}` in `%APPDATA%\LG Cast Player\config.json` (Windows) / `lg_cast_state.json` (Android) and waits for `PLAYING` before dispatching `Seek`. |
 | **Works over Android Mobile Hotspot too.** Turn on your phone hotspot, connect your LG TV, and cast even with Mobile Data enabled. | **Hotspot SoftAP interface routing.** Filters cellular/VPN interfaces (`rmnet`, `ccmni`, `tun`, `ppp`), prioritizes `ap*`/`swlan*`/`softap*`/`wlan*`, sends multicast + ARP/subnet unicast `M-SEARCH`, and probes `:1686` directly. |
-| **Switch audio/subtitle tracks & resize subtitles.** Includes an integrated TV track/D-Pad controller since DLNA only exposes CC ON/OFF. | **LG webOS SSAP WebSocket + Pointer Input client.** Connects via `wss://<tv_ip>:3001` / `ws://<tv_ip>:3000`, persists pairing `client-key` per TV IP, and dispatches `DOWN`, D-Pad, and `system.settings` calls. |
+| **Switch audio/subtitle tracks & resize subtitles.** Includes an integrated TV track/D-Pad controller, plus a **Kodi (webOS) Mode** with live audio & subtitle track pickers. | **LG webOS SSAP + Kodi JSON-RPC client.** Connects via `wss://<tv_ip>:3001` / `ws://<tv_ip>:3000` to launch `org.xbmc.kodi` automatically, and controls Kodi `:8080/jsonrpc` (`Playlist.Add`, `Player.Open`, `SetAudioStream`, `SetSubtitle`). |
+| **Seek offline without re-downloading.** Buffered video chunks stay reusable across seeks and sessions on Android (`10 GB` cap by default). | **`PersistentStreamCache` + `readCovering` (`ConcurrentSkipListMap`).** Indexes chunks by byte range on disk (`meta.json` + `.chk`), serving arbitrary seek offsets offline while capping hot RAM to `~28 MB`. |
 
 ---
 
@@ -52,7 +53,8 @@ Smart TV casting tools usually fail in one of two ways: either they hand raw HTT
 -   **Concurrent byte-range proxy**: Configurable upstream connection count (`connections`, default `6`) and chunk size (`chunk_mb`, default `2.0 MB`), defaulting local HTTP server port `8765` (falls back to an ephemeral port if busy).
 -   **Live `LG-Cast` DLNA Media Server**: Browse all open playlists directly from the LG TV *Media Player* app — updates reflect automatically via UPnP GENA `NOTIFY`.
 -   **Auto-play next episode & position memory**: Queues the next track via `SetNextAVTransportURI` and watches `GetTransportInfo` / `GetPositionInfo` every second; auto-clears saved resume position when finished (`rel >= dur - 25s`).
--   **Subtitle ON/OFF + Track/Size Remote**: Toggles `X_SetSubtitle` (`ON`/`OFF`) synchronized with `X_GetSubtitle`, plus a dedicated **Tracks / Sub** (`TvRemoteDialog` / `sheet_tv_remote`) popup over LG webOS SSAP.
+-   **Dual TV Player Modes (LG Media Player & Kodi webOS)**: Cast via built-in DLNA/UPnP *Media Player* **or** switch to **Kodi Mode** (`org.xbmc.kodi`) for SSAP auto-launch, full Kodi playlist queue sync (`Playlist.Clear` / `Playlist.Add` / `Player.Open`), and live audio & subtitle track switching over JSON-RPC.
+-   **Unified Episode-Named Proxy URLs**: Both DLNA and Kodi receive consistent `/pl/<pl_id>/ep/<idx>/<Title><ext>` stream URLs so episode names appear cleanly everywhere without duplicate queue entries.
 
 ### Windows Desktop App (`windows/`)
 -   Modern Windows 11 dark PySide6 UI with DWM immersive dark titlebar (`DwmSetWindowAttribute`).
@@ -62,7 +64,8 @@ Smart TV casting tools usually fail in one of two ways: either they hand raw HTT
 ### Android App (`android/`)
 -   Native Kotlin + Material 3 UI with navigation drawer for playlists, bottom TV picker sheet, full playback/seek controls, activity log dialog, and SSAP remote sheet.
 -   Storage Access Framework (SAF) support for opening `.m3u` playlists and streaming local `content://` videos cleanly over the LAN proxy.
--   Persistent `CastService` foreground service holding `PARTIAL_WAKE_LOCK`, `WifiLock`, and `MulticastLock` (`stopWithTask="false"`) — survives app swipes from Recents and shuts down cleanly only from the notification **Stop & Exit** action.
+-   **10 GB Persistent Reusable Disk Cache**: Configurable disk cache cap (`10 GB` default), customizable forward read-ahead (`384 MB` default), auto-clean retention (`7 days` default / Never / `1–30 days`), manual Clear Cache, and arbitrary-offset offline seek coverage (`readCovering`).
+-   **Persistent `CastService` Keep-Alive**: Foreground service (`lg_cast_keepalive`) holding `PARTIAL_WAKE_LOCK`, `WifiLock`, and `MulticastLock` (`stopWithTask="false"`) — survives app swipes from Recents and shuts down cleanly only from the notification **Stop & Exit** action.
 
 ---
 
@@ -81,6 +84,8 @@ Smart TV casting tools usually fail in one of two ways: either they hand raw HTT
 | **Last Played Episode & Resume** | ✅ Auto-resume `Seek` (`config.json`) | ✅ Auto-resume `Seek` (`lg_cast_state.json`) |
 | **Subtitles ON/OFF & Track Remote** | ✅ `X_SetSubtitle` + `TvRemoteDialog` (SSAP) | ✅ `X_SetSubtitle` + `sheet_tv_remote` (SSAP) |
 | **Background WakeLock Survival** | Desktop window lifecycle | ✅ `CpuWakeLock` + `WifiLock` + notification exit |
+| **Kodi (webOS) Mode & Queue Sync** | ✅ JSON-RPC `:8080`, SSAP auto-launch & track picker | ✅ JSON-RPC `:8080`, SSAP auto-launch & track picker |
+| **Persistent Disk Stream Cache** | In-memory sliding window | ✅ `10 GB` default LRU `.chk` cache + offline seek coverage |
 | **Standalone Package / CLI** | `LG Cast Player.exe` + `cast_playlist.py` CLI | `app-debug.apk` (`minSdk 24`, `targetSdk 34`) |
 
 ---

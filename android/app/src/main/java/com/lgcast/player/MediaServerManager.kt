@@ -61,7 +61,7 @@ class MediaServerConfig(
         return pl.episodes.firstOrNull { it.index == idx }
     }
 
-    fun epUri(ep: Episode, plId: Int): String = "$baseUrl/pl/$plId/ep/${ep.index}${ep.ext}"
+    fun epUri(ep: Episode, plId: Int): String = MediaUtils.namedProxyUrl(baseUrl, ep, plId)
 
     fun deviceXml(): String = """<?xml version="1.0" encoding="utf-8"?>
 <root xmlns="urn:schemas-upnp-org:device-1-0" xmlns:dlna="urn:schemas-dlna-org:device-1-0">

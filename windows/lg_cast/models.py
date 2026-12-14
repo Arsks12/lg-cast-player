@@ -84,6 +84,13 @@ def is_local_source(source: str) -> Path | None:
     return p if p.is_file() else None
 
 
+def named_proxy_url(base_url: str, ep: Episode, pl_id: int) -> str:
+    """Build a proxy stream URL ending with a URL-encoded episode filename."""
+    raw = re.sub(r'[\\/:*?"<>|\r\n]+', " ", ep.title).strip() or f"Episode {ep.index}"
+    fname = raw if raw.lower().endswith(ep.ext.lower()) else f"{raw}{ep.ext}"
+    return f"{base_url}/pl/{pl_id}/ep/{ep.index}/{urllib.parse.quote(fname, safe='')}"
+
+
 def detect_ext_and_mime(
     url: str,
     filename: str | None = None,

@@ -12,6 +12,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -20,10 +21,13 @@ import kotlinx.coroutines.sync.withPermit
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import org.w3c.dom.Element
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.OutputStream
@@ -32,17 +36,24 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.concurrent.thread
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.withTimeoutOrNull
 
-class UpstreamMetaCache(private val context: Context) {
+class UpstreamMetaCache(
+    private val context: Context,
+    private val diskCache: PersistentStreamCache? = null,
+) {
     private val cache = ConcurrentHashMap<String, UpstreamInfo>()
     private val locks = ConcurrentHashMap<String, Mutex>()
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -66,6 +77,15 @@ class UpstreamMetaCache(private val context: Context) {
         }
         cache[ep.url]?.let { return it }
         val info = probeHttp(ep.url)
+        if (info.size != null && info.acceptRanges) {
+            cache[ep.url] = info
+            diskCache?.saveMeta(ep.url, info)
+            return info
+        }
+        diskCache?.loadMeta(ep.url)?.let {
+            cache[ep.url] = it
+            return it
+        }
         cache[ep.url] = info
         return info
     }
@@ -82,6 +102,15 @@ class UpstreamMetaCache(private val context: Context) {
         return mutex.withLock {
             cache[ep.url]?.let { return it }
             val info = probeHttp(ep.url)
+            if (info.size != null && info.acceptRanges) {
+                cache[ep.url] = info
+                diskCache?.saveMeta(ep.url, info)
+                return info
+            }
+            diskCache?.loadMeta(ep.url)?.let {
+                cache[ep.url] = it
+                return it
+            }
             cache[ep.url] = info
             info
         }
@@ -150,6 +179,8 @@ class ConcurrentProxyServer(
     val gena: GenaEventManager,
     @Volatile var connections: Int = 6,
     @Volatile var chunkBytes: Int = 2 * 1024 * 1024,
+    @Volatile var readAheadMb: Int = 384,
+    val diskCache: PersistentStreamCache = PersistentStreamCache(File(context.cacheDir, "stream_cache")),
 ) {
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var serverSocket: ServerSocket? = null
@@ -158,19 +189,57 @@ class ConcurrentProxyServer(
     @Volatile
     private var running = false
 
+    private class ClientDisconnectedException(cause: Throwable) : Exception(cause)
+
+    // Bounded RAM cache across all active TV connections (max 14 hot chunks ~= 28 MB); overflow spills to persistent LRU disk cache (10 GB default).
+    private val globalRamSlots = Semaphore(14)
+
+    init {
+        runCatching { File(context.cacheDir, "lg_cast_forward.bin").delete() }
+    }
+
     val streamClient: OkHttpClient = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_1_1))
         .dispatcher(
             Dispatcher().apply {
                 maxRequests = 64
-                maxRequestsPerHost = 32
+                maxRequestsPerHost = 24
             },
         )
-        .connectionPool(ConnectionPool(32, 2, TimeUnit.MINUTES))
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(24, 2, TimeUnit.MINUTES))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(14, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
+
+    fun configureCache(maxGb: Float, autoCleanDays: Int, lookaheadMb: Int = readAheadMb) {
+        readAheadMb = lookaheadMb.coerceIn(32, 4096)
+        diskCache.configure(maxGb, autoCleanDays)
+    }
+
+    fun getCacheStats(): CacheStats = diskCache.stats()
+
+    fun pruneCache() = diskCache.pruneAndTrim()
+
+    fun clearCache() = diskCache.clearAll()
+
+    private fun writeClient(out: OutputStream, buf: ByteArray, len: Int = buf.size) {
+        try {
+            out.write(buf, 0, len)
+        } catch (e: Exception) {
+            throw ClientDisconnectedException(e)
+        }
+    }
+
+    private fun flushClient(out: OutputStream) {
+        try {
+            out.flush()
+        } catch (e: Exception) {
+            throw ClientDisconnectedException(e)
+        }
+    }
 
     fun setConcurrency(conns: Int, chunkSz: Int) {
         connections = conns.coerceIn(1, 16)
@@ -192,6 +261,7 @@ class ConcurrentProxyServer(
                 try {
                     val client = ss.accept()
                     client.tcpNoDelay = true
+                    runCatching { client.sendBufferSize = 512 * 1024 }
                     scope.launch { handleSocket(client) }
                 } catch (_: Exception) {
                     if (!running) break
@@ -243,7 +313,7 @@ class ConcurrentProxyServer(
                     path == "/dms/control/cds" && method == "POST" -> handleCdsPost(out, headers, body)
                     path == "/dms/control/cms" && method == "POST" -> handleCmsPost(out, headers)
                     else -> {
-                        val epMatch = Regex("^(?:/pl/(\\d+))?/ep/(\\d+)(?:\\.[^/]+)?$").matchEntire(path)
+                        val epMatch = Regex("^(?:/pl/(\\d+))?/ep/(\\d+)(?:/[^/]+|\\.[^/]+)?$").matchEntire(path)
                         if (epMatch == null) {
                             sendSimple(out, 404, "Not Found", "Not found")
                         } else {
@@ -450,8 +520,17 @@ class ConcurrentProxyServer(
         try {
             if (ep.isLocal) {
                 streamLocalFile(ep.url, start, end, out)
-            } else if (length <= chunkBytes || connections <= 1) {
-                streamRangeDirect(ep, info.finalUrl, start, end, out)
+            } else if (length <= minOf(512 * 1024L, chunkBytes.toLong()) || connections <= 1) {
+                var cursor = start
+                while (cursor <= end) {
+                    val hit = diskCache.readCovering(ep.url, cursor, end) ?: break
+                    writeClient(out, hit)
+                    cursor += hit.size.toLong()
+                }
+                flushClient(out)
+                if (cursor <= end) {
+                    streamRangeDirect(ep, info.finalUrl, cursor, end, out, cacheKeyUrl = if ((end - cursor + 1L) <= chunkBytes) ep.url else null)
+                }
             } else {
                 streamRangeConcurrent(ep, info.finalUrl, start, end, out)
             }
@@ -550,9 +629,18 @@ class ConcurrentProxyServer(
         }
     }
 
-    private suspend fun streamRangeDirect(ep: Episode, targetUrl: String, start: Long, end: Long, out: OutputStream) {
+    private suspend fun streamRangeDirect(
+        ep: Episode,
+        targetUrl: String,
+        start: Long,
+        end: Long,
+        out: OutputStream,
+        cacheKeyUrl: String? = null,
+    ) {
         var url = targetUrl
         val buf = ByteArray(64 * 1024)
+        val expectedLen = (end - start + 1L)
+        val shouldCapture = cacheKeyUrl != null && diskCache.isEnabled() && expectedLen in 1L..(4L * 1024L * 1024L)
         for (attempt in 0..2) {
             coroutineContext.ensureActive()
             val call = streamClient.newCall(
@@ -573,17 +661,24 @@ class ConcurrentProxyServer(
                     }
                     if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
                     val bs = resp.body?.byteStream() ?: return
+                    val capStream = if (shouldCapture) ByteArrayOutputStream(expectedLen.toInt()) else null
                     while (true) {
                         coroutineContext.ensureActive()
                         val n = bs.read(buf)
                         if (n <= 0) break
-                        out.write(buf, 0, n)
+                        writeClient(out, buf, n)
+                        capStream?.write(buf, 0, n)
                     }
-                    out.flush()
+                    flushClient(out)
+                    if (capStream != null && capStream.size().toLong() == expectedLen) {
+                        diskCache.put(cacheKeyUrl!!, start, capStream.toByteArray())
+                    }
                     return
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (cd: ClientDisconnectedException) {
+                throw cd
             } catch (e: Exception) {
                 if (attempt == 2) throw e
                 delay(300L * (attempt + 1))
@@ -643,62 +738,223 @@ class ConcurrentProxyServer(
         targetUrl: String,
         start: Long,
         end: Long,
-        out: OutputStream,
+        rawOut: OutputStream,
     ) = coroutineScope {
+        val out = BufferedOutputStream(rawOut, 128 * 1024)
         val cSize = chunkBytes.toLong()
-        val total = (((end - start) / cSize) + 1L).toInt()
-        val conns = connections
-        val maxWindowByRam = maxOf(2, (24 * 1024 * 1024) / chunkBytes.coerceAtLeast(256 * 1024))
-        val window = minOf(maxOf(conns + 2, 6), maxWindowByRam)
-        val sem = Semaphore(conns)
-        val inFlight = ConcurrentHashMap<Int, CompletableDeferred<ByteArray>>()
-        val jobs = ConcurrentHashMap<Int, Job>()
+        val maxLookaheadBytes = if (diskCache.isEnabled()) {
+            val wantBytes = readAheadMb.coerceIn(32, 4096).toLong() * 1024L * 1024L
+            minOf(wantBytes, maxOf(32L * 1024L * 1024L, (diskCache.maxBytes * 8L) / 10L))
+        } else {
+            28L * 1024L * 1024L
+        }
 
-        fun chunkRange(idx: Int): Pair<Long, Long> {
-            val cStart = start + idx.toLong() * cSize
+        var cursor = start
+        val cachedUntil = diskCache.contiguousEnd(ep.url, cursor)
+        if (cachedUntil >= cursor) {
+            val liveReadPos = AtomicLong(cursor)
+            val topUpJob = if (cachedUntil < end && diskCache.isEnabled()) {
+                launch(Dispatchers.IO) {
+                    val conns = connections.coerceIn(2, 16)
+                    val nextTopUp = AtomicLong(cachedUntil + 1L)
+                    val helpers = List(conns) {
+                        launch(Dispatchers.IO) {
+                            while (isActive) {
+                                val readAt = liveReadPos.get()
+                                if (nextTopUp.get() >= readAt + maxLookaheadBytes) {
+                                    delay(120)
+                                    continue
+                                }
+                                val cStart = nextTopUp.getAndAdd(cSize)
+                                if (cStart > end) break
+                                val cEnd = minOf(end, cStart + cSize - 1L)
+                                val expLen = (cEnd - cStart + 1L).toInt()
+                                if (diskCache.get(ep.url, cStart, expLen) != null) continue
+                                try {
+                                    val data = fetchChunk(ep, targetUrl, cStart, cEnd)
+                                    diskCache.put(ep.url, cStart, data)
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    helpers.forEach { it.join() }
+                }
+            } else {
+                null
+            }
+
+            try {
+                while (cursor <= end) {
+                    coroutineContext.ensureActive()
+                    val hit = diskCache.readCovering(ep.url, cursor, end) ?: break
+                    writeClient(out, hit)
+                    cursor += hit.size.toLong()
+                    liveReadPos.set(cursor)
+                    if (cursor - start < 2 * 1024 * 1024 || (cursor / cSize) % 2L == 0L || cursor > end) {
+                        flushClient(out)
+                    }
+                }
+                flushClient(out)
+                if (cursor > end) return@coroutineScope
+            } finally {
+                topUpJob?.cancel()
+            }
+        }
+
+        val remainingLength = end - cursor + 1L
+        val headLen = minOf(512 * 1024L, remainingLength)
+        val diskWindow = maxOf(8, (maxLookaheadBytes / cSize).toInt().coerceAtMost(2048))
+
+        val bodyStart = cursor + headLen
+        if (bodyStart > end) {
+            val hit = diskCache.readCovering(ep.url, cursor, end)
+            if (hit != null && hit.size.toLong() == remainingLength) {
+                writeClient(out, hit)
+                flushClient(out)
+            } else {
+                streamRangeDirect(ep, targetUrl, cursor, end, out, cacheKeyUrl = ep.url)
+            }
+            return@coroutineScope
+        }
+
+        val totalChunks = (((end - bodyStart) / cSize) + 1L).toInt()
+        val conns = connections.coerceIn(2, 16)
+        val ramWindow = minOf(maxOf(conns + 2, 10), 14)
+
+        class RamChunk(val data: ByteArray, val held: AtomicBoolean = AtomicBoolean(true))
+        val ramMap = ConcurrentHashMap<Int, RamChunk>()
+        val ready = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
+        val writeIdx = AtomicLong(0L)
+        val nextAssign = AtomicLong(0L)
+
+        fun chunkBounds(idx: Int): Pair<Long, Long> {
+            val cStart = bodyStart + idx.toLong() * cSize
             val cEnd = minOf(end, cStart + cSize - 1L)
             return cStart to cEnd
         }
 
-        fun launchChunk(idx: Int) {
-            val (cStart, cEnd) = chunkRange(idx)
-            val def = CompletableDeferred<ByteArray>()
-            inFlight[idx] = def
-            jobs[idx] = launch(Dispatchers.IO) {
-                try {
-                    val data = sem.withPermit {
-                        fetchChunk(ep, targetUrl, cStart, cEnd)
-                    }
-                    def.complete(data)
-                } catch (e: Throwable) {
-                    def.completeExceptionally(e)
-                }
+        fun ensureDeferred(idx: Int): CompletableDeferred<Unit> =
+            ready.getOrPut(idx) { CompletableDeferred() }
+
+        fun releaseRam(rc: RamChunk) {
+            if (rc.held.compareAndSet(true, false)) {
+                runCatching { globalRamSlots.release() }
             }
         }
 
-        for (i in 1..minOf(total - 1, window)) {
-            launchChunk(i)
+        fun storeChunk(idx: Int, cStart: Long, data: ByteArray) {
+            val nearWriter = idx < writeIdx.get() + ramWindow
+            if (nearWriter && globalRamSlots.tryAcquire()) {
+                val rc = RamChunk(data)
+                val prev = ramMap.put(idx, rc)
+                if (prev != null) releaseRam(prev)
+            } else {
+                diskCache.put(ep.url, cStart, data)
+            }
+            ensureDeferred(idx).complete(Unit)
+        }
+
+        // Launch continuous worker pool filling persistent 10 GB LRU cache ahead of TV playback without head-of-line stalls
+        val workers = List(conns) {
+            launch(Dispatchers.IO) {
+                while (isActive) {
+                    val curWrite = writeIdx.get()
+                    if (nextAssign.get() >= curWrite + diskWindow) {
+                        delay(80)
+                        continue
+                    }
+                    val idxL = nextAssign.getAndIncrement()
+                    if (idxL >= totalChunks) break
+                    val idx = idxL.toInt()
+                    val (cStart, cEnd) = chunkBounds(idx)
+                    val expLen = (cEnd - cStart + 1L).toInt()
+                    val def = ensureDeferred(idx)
+                    if (def.isCompleted) continue
+                    try {
+                        val cached = diskCache.readCovering(ep.url, cStart, cEnd)
+                        if (cached != null && cached.size == expLen) {
+                            storeChunk(idx, cStart, cached)
+                        } else {
+                            val data = fetchChunk(ep, targetUrl, cStart, cEnd)
+                            storeChunk(idx, cStart, data)
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Throwable) {
+                        def.completeExceptionally(e)
+                        break
+                    }
+                }
+            }
         }
 
         try {
-            val (c0Start, c0End) = chunkRange(0)
-            streamRangeDirect(ep, targetUrl, c0Start, c0End, out)
+            // Fast first-512 KB startup while all workers are already pulling chunks ahead in parallel
+            val headCached = diskCache.readCovering(ep.url, cursor, cursor + headLen - 1L)
+            if (headCached != null && headCached.size.toLong() == headLen) {
+                writeClient(out, headCached)
+                flushClient(out)
+            } else {
+                streamRangeDirect(ep, targetUrl, cursor, cursor + headLen - 1L, out, cacheKeyUrl = ep.url)
+            }
 
-            for (idx in 1 until total) {
-                val def = inFlight.remove(idx)!!
-                val data = def.await()
-                jobs.remove(idx)
-                out.write(data)
-                val nextLaunch = idx + window
-                if (nextLaunch < total) {
-                    launchChunk(nextLaunch)
+            for (idx in 0 until totalChunks) {
+                writeIdx.set(idx.toLong())
+                val def = ensureDeferred(idx)
+                val (cStart, cEnd) = chunkBounds(idx)
+                val expLen = (cEnd - cStart + 1L).toInt()
+
+                // If next chunk stalls > 3.5 s while TV is waiting, hedge on a fresh HTTP socket
+                if (!def.isCompleted) {
+                    val doneFast = withTimeoutOrNull(3_500L) {
+                        def.await()
+                        true
+                    }
+                    if (doneFast != true && !def.isCompleted) {
+                        val hedge = launch(Dispatchers.IO) {
+                            runCatching {
+                                val data = fetchChunk(ep, targetUrl, cStart, cEnd)
+                                storeChunk(idx, cStart, data)
+                            }
+                        }
+                        try {
+                            def.await()
+                        } finally {
+                            hedge.cancel()
+                        }
+                    }
+                } else {
+                    def.await()
+                }
+                ready.remove(idx)
+
+                val ram = ramMap.remove(idx)
+                if (ram != null) {
+                    try {
+                        writeClient(out, ram.data)
+                        diskCache.put(ep.url, cStart, ram.data)
+                    } finally {
+                        releaseRam(ram)
+                    }
+                } else {
+                    val diskData = diskCache.get(ep.url, cStart, expLen)
+                        ?: fetchChunk(ep, targetUrl, cStart, cEnd).also { diskCache.put(ep.url, cStart, it) }
+                    writeClient(out, diskData)
+                }
+                if (idx % 2 == 1 || idx == totalChunks - 1) {
+                    flushClient(out)
                 }
             }
-            out.flush()
+            flushClient(out)
         } finally {
-            for (j in jobs.values) j.cancel()
-            jobs.clear()
-            inFlight.clear()
+            workers.forEach { it.cancel() }
+            ramMap.values.forEach { releaseRam(it) }
+            ramMap.clear()
+            ready.clear()
         }
     }
 }

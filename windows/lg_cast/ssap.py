@@ -240,6 +240,48 @@ class WebOsSsapClient:
 
         asyncio.run_coroutine_threadsafe(_go(), self._loop)
 
+    def get_foreground_app_id(self, cb) -> None:
+        if self.state != "PAIRED" or self._loop is None:
+            cb(None)
+            return
+
+        async def _go() -> None:
+            resp = await self._request("ssap://com.webos.applicationManager/getForegroundAppInfo")
+            cb(((resp or {}).get("payload") or {}).get("appId"))
+
+        asyncio.run_coroutine_threadsafe(_go(), self._loop)
+
+    def launch_app_matching(self, keyword: str, fallback_id: str, cb=None) -> None:
+        if self.state != "PAIRED" or self._loop is None:
+            if cb:
+                cb(False, "Pair TV Remote first")
+            return
+
+        async def _go() -> None:
+            target_id = fallback_id
+            lp = await self._request("ssap://com.webos.applicationManager/listLaunchPoints")
+            points = ((lp or {}).get("payload") or {}).get("launchPoints") or []
+            for item in points:
+                if not isinstance(item, dict):
+                    continue
+                aid = str(item.get("id") or "")
+                title = str(item.get("title") or "")
+                if keyword.lower() in aid.lower() or keyword.lower() in title.lower():
+                    if aid:
+                        target_id = aid
+                        break
+
+            resp = await self._request("ssap://system.launcher/launch", {"id": target_id})
+            ok = bool(resp and resp.get("type") == "response" and (resp.get("payload") or {}).get("returnValue"))
+            if ok:
+                msg = f"Launched {target_id} on TV"
+            else:
+                msg = (resp or {}).get("error") or f"Failed to launch {target_id} on TV"
+            if cb:
+                cb(ok, msg)
+
+        asyncio.run_coroutine_threadsafe(_go(), self._loop)
+
     def disconnect(self) -> None:
         self._stop_req = True
         loop = self._loop

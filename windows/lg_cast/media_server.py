@@ -18,6 +18,7 @@ from .models import (
     PlaylistGroup,
     build_didl_container,
     build_didl_item,
+    named_proxy_url,
     wrap_didl,
 )
 
@@ -165,7 +166,7 @@ class MediaServerConfig:
 
     def ep_uri(self, ep: Episode, pl_id: int | None = None) -> str:
         pid = self.active_pl_id if pl_id is None else pl_id
-        return f"{self.base_url}/pl/{pid}/ep/{ep.index}{ep.ext}"
+        return named_proxy_url(self.base_url, ep, pid)
 
     def device_xml(self) -> str:
         return (

@@ -7,7 +7,7 @@ import threading
 import time
 
 from .dlna import DLNAClient
-from .models import Episode, format_hms, parse_hms
+from .models import Episode, format_hms, named_proxy_url, parse_hms
 from .proxy import UpstreamMetaCache, probe_url_sync
 
 
@@ -65,9 +65,16 @@ class PlaylistController:
                 self.pl_id = pl_id
             if self.current_idx >= len(self.episodes):
                 self.current_idx = max(0, len(self.episodes) - 1)
+            uris = [self.named_proxy_url(ep) for ep in self.episodes]
+        sync_fn = getattr(self.dlna, "sync_playlist_queue", None)
+        if callable(sync_fn):
+            threading.Thread(target=lambda: sync_fn(uris), daemon=True).start()
 
     def proxy_url(self, ep: Episode) -> str:
         return f"{self.base_url}/pl/{self.pl_id}/ep/{ep.index}{ep.ext}"
+
+    def named_proxy_url(self, ep: Episode) -> str:
+        return named_proxy_url(self.base_url, ep, self.pl_id)
 
     def _get_size_sync(self, ep: Episode) -> int | None:
         cached = self.meta_cache.get_cached(ep.url)
@@ -84,7 +91,7 @@ class PlaylistController:
         if not self.autoplay or next_one_based > len(self.episodes):
             return
         ep = self.episodes[next_one_based - 1]
-        uri = self.proxy_url(ep)
+        uri = self.named_proxy_url(ep)
 
         def _worker() -> None:
             try:
@@ -101,7 +108,8 @@ class PlaylistController:
             return
 
         ep = self.episodes[one_based_index - 1]
-        uri = self.proxy_url(ep)
+        uri = self.named_proxy_url(ep)
+        queue_uris = [self.named_proxy_url(it) for it in self.episodes]
         size = self._get_size_sync(ep)
         target_resume = max(0, int(resume_sec))
 
@@ -117,11 +125,17 @@ class PlaylistController:
             self._last_rel_sec = target_resume
             self._last_dur_sec = 0
 
-            try:
-                self.dlna.stop()
-            except Exception:
-                pass
-            time.sleep(0.3)
+            q_fn = getattr(self.dlna, "set_playlist_queue", None)
+            if callable(q_fn):
+                q_fn(queue_uris, one_based_index - 1)
+            stop_check = getattr(self.dlna, "should_stop_before_play", None)
+            should_stop = bool(stop_check()) if callable(stop_check) else True
+            if should_stop:
+                try:
+                    self.dlna.stop()
+                except Exception:
+                    pass
+                time.sleep(0.3)
 
             self.dlna.set_av_transport_uri(uri, ep.title, ep.mime_type, size=size)
             self.dlna.play()
@@ -321,7 +335,7 @@ class PlaylistController:
 
             rel_sec = parse_hms(pinfo["rel_time"])
             dur_sec = parse_hms(pinfo["duration"])
-            uri_m = re.search(r"(?:/pl/(\d+))?/ep/(\d+)(?:\.[a-z0-9]+)?$", pinfo["uri"])
+            uri_m = re.search(r"(?:/pl/(\d+))?/ep/(\d+)(?=[/.]|$)", pinfo["uri"])
 
             should_advance = False
             synced_idx: int | None = None
@@ -343,14 +357,15 @@ class PlaylistController:
                 ):
                     tv_one_based = int(uri_m.group(2))
                     if 1 <= tv_one_based <= len(self.episodes) and tv_one_based - 1 != self.current_idx:
+                        if self._last_dur_sec > 0 and self._last_rel_sec >= max(0, self._last_dur_sec - 35):
+                            prev_finished_ep = self.episodes[self.current_idx]
+                            prev_finished_dur = self._last_dur_sec
                         self.current_idx = tv_one_based - 1
                         self._has_played = True
                         self._pending_resume_sec = 0
                         self._seek_hold_target = None
-                        if rel_sec > 0:
-                            self._last_rel_sec = rel_sec
-                        if dur_sec > 0:
-                            self._last_dur_sec = dur_sec
+                        self._last_rel_sec = rel_sec if rel_sec > 0 else 0
+                        self._last_dur_sec = dur_sec if dur_sec > 0 else 0
                         synced_idx = tv_one_based
 
                 hold_t = self._seek_hold_target

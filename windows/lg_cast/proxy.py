@@ -579,10 +579,10 @@ class ConcurrentProxyApp:
         app.router.add_route("UNSUBSCRIBE", "/dms/event/{svc}", self.handle_subscribe)
         app.router.add_route("POST", "/dms/control/cds", self.handle_cds_post)
         app.router.add_route("POST", "/dms/control/cms", self.handle_cms_post)
-        app.router.add_route("GET", r"/pl/{pl_id:\d+}/ep/{idx:\d+}{ext:(?:\.[^/]+)?}", self.handle_episode)
-        app.router.add_route("HEAD", r"/pl/{pl_id:\d+}/ep/{idx:\d+}{ext:(?:\.[^/]+)?}", self.handle_episode)
-        app.router.add_route("GET", r"/ep/{idx:\d+}{ext:(?:\.[^/]+)?}", self.handle_episode)
-        app.router.add_route("HEAD", r"/ep/{idx:\d+}{ext:(?:\.[^/]+)?}", self.handle_episode)
+        app.router.add_route("GET", r"/pl/{pl_id:\d+}/ep/{idx:\d+}{tail:(?:(?:/|\.)[^/]+)?}", self.handle_episode)
+        app.router.add_route("HEAD", r"/pl/{pl_id:\d+}/ep/{idx:\d+}{tail:(?:(?:/|\.)[^/]+)?}", self.handle_episode)
+        app.router.add_route("GET", r"/ep/{idx:\d+}{tail:(?:(?:/|\.)[^/]+)?}", self.handle_episode)
+        app.router.add_route("HEAD", r"/ep/{idx:\d+}{tail:(?:(?:/|\.)[^/]+)?}", self.handle_episode)
         return app
 
 

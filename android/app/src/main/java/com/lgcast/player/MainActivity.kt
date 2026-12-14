@@ -139,23 +139,41 @@ class MainActivity : AppCompatActivity() {
     private fun maybePromptBatteryOptimization(force: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-        if (pm.isIgnoringBatteryOptimizations(packageName)) {
-            if (force) {
-                Toast.makeText(this, "Keep Alive active: Battery usage is already Unrestricted", Toast.LENGTH_SHORT).show()
-            }
-            return
-        }
+        val whitelisted = pm.isIgnoringBatteryOptimizations(packageName)
+        if (whitelisted && !force) return
+
         val prefs = getSharedPreferences("lg_cast_prefs", Context.MODE_PRIVATE)
         if (!force && prefs.getBoolean("battery_prompt_asked", false)) return
         prefs.edit().putBoolean("battery_prompt_asked", true).apply()
 
-        MaterialAlertDialogBuilder(this)
+        val msg = buildString {
+            if (whitelisted) {
+                append("Standard Android Battery Optimization is already Unrestricted.\n\n")
+            } else {
+                append("1. Tap 'Allow Unrestricted' to disable Android Doze killing the DLNA proxy.\n\n")
+            }
+            append("On Realme / OPPO / OnePlus phones, the system killer (Athena) may still stop long streams unless you also enable:\n")
+            append("• App Info → Battery usage → Allow background activity\n")
+            append("• Lock this app in Recents (tap ⋮ or ▾ → Lock)")
+        }
+
+        val dlg = MaterialAlertDialogBuilder(this)
             .setTitle("Keep Alive in Background")
-            .setMessage(
-                "To keep streaming and DLNA server alive like Termux when screen is off or closed from Recents " +
-                    "(stopping only when you tap 'Stop & Exit' in the notification), allow Unrestricted battery usage.",
-            )
-            .setPositiveButton("Allow Unrestricted") { _, _ ->
+            .setMessage(msg)
+            .setNeutralButton("App Settings") { _, _ ->
+                runCatching {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName"),
+                        ),
+                    )
+                }
+            }
+            .setNegativeButton("Close", null)
+
+        if (!whitelisted) {
+            dlg.setPositiveButton("Allow Unrestricted") { _, _ ->
                 runCatching {
                     startActivity(
                         Intent(
@@ -167,8 +185,8 @@ class MainActivity : AppCompatActivity() {
                     runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
                 }
             }
-            .setNegativeButton("Later", null)
-            .show()
+        }
+        dlg.show()
     }
 
     private fun takePersistable(uri: Uri) {
@@ -225,6 +243,7 @@ class MainActivity : AppCompatActivity() {
             openM3uLauncher.launch(arrayOf("*/*"))
         }
         binding.btnTvChip.setOnClickListener { showTvPickerSheet() }
+        binding.btnModeChip.setOnClickListener { showPlayerModeDialog() }
 
         binding.drawerNewPl.setOnClickListener { repo.createNewPlaylist() }
         binding.drawerOpenM3u.setOnClickListener {
@@ -261,8 +280,21 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
-                    repo.serverAddress.collect { addr ->
-                        binding.drawerServerLbl.text = "DLNA Server: $addr • LG-Cast"
+                    combine(repo.serverAddress, repo.playerMode) { addr, mode -> addr to mode }.collect { (addr, mode) ->
+                        val isKodi = mode.equals("KODI", ignoreCase = true)
+                        binding.btnModeChip.text = if (isKodi) "Mode: Kodi" else "Mode: LG Player"
+                        binding.btnModeChip.setTextColor(getColor(if (isKodi) R.color.accent_cyan else R.color.fg_primary))
+                        val modeLabel = if (isKodi) "Kodi Proxy" else "LG-Cast DLNA"
+                        binding.drawerServerLbl.text = "Server: $addr • $modeLabel"
+                    }
+                }
+                launch {
+                    repo.errors.collect { msg ->
+                        MaterialAlertDialogBuilder(this@MainActivity)
+                            .setTitle("Playback Error")
+                            .setMessage(msg)
+                            .setPositiveButton("OK", null)
+                            .show()
                     }
                 }
                 launch {
@@ -453,13 +485,32 @@ class MainActivity : AppCompatActivity() {
         val b = SheetTvRemoteBinding.inflate(layoutInflater)
         dlg.setContentView(b.root)
 
-        if (repo.ssapStatus.value.state == SsapState.DISCONNECTED) {
-            repo.pairOrReconnectSsap()
+        val isKodi = repo.isKodiMode()
+        b.trKodiPanel.visibility = if (isKodi) View.VISIBLE else View.GONE
+        b.trCaptionRow.visibility = if (isKodi) View.GONE else View.VISIBLE
+
+        if (isKodi) {
+            b.trTitle.text = "Kodi Tracks, Subtitles & Remote"
+            b.trStatus.text = "Kodi JSON-RPC at ${dev.ip}:${repo.settings.kodiPort}"
+            b.trOpenBar.text = "Show Kodi OSD"
+            b.trCcKey.text = "Subs"
+            b.trAudioKey.text = "Audio"
+            b.trInfoKey.text = "Info"
+            b.trMenuKey.text = "OSD"
+            b.trExit.text = "Home"
+            b.trDpadHint.text = "Kodi Remote D-Pad (or pick Audio / Subtitle track directly above):"
+            repo.refreshKodiTracks()
+        } else {
+            b.trTitle.text = "TV Tracks, Subtitles & Remote"
+            b.trDpadHint.text = "Use D-Pad in LG Media Player to pick SUB (Track, Size, Color) or Audio Language:"
+            if (repo.ssapStatus.value.state == SsapState.DISCONNECTED) {
+                repo.pairOrReconnectSsap()
+            }
         }
 
         val statusJob = lifecycleScope.launch {
             repo.ssapStatus.collect { st ->
-                b.trStatus.text = st.message
+                if (!isKodi) b.trStatus.text = st.message
                 b.trPairBtn.text = when (st.state) {
                     SsapState.PAIRED -> "Re-pair"
                     SsapState.AWAITING_TV_PROMPT -> "Allow on TV"
@@ -470,7 +521,109 @@ class MainActivity : AppCompatActivity() {
         }
         val subJob = lifecycleScope.launch {
             repo.subsOn.collect { on ->
-                b.trCcToggle.text = if (on) "DLNA CC: ON" else "DLNA CC: OFF"
+                b.trCcToggle.text = if (isKodi) {
+                    if (on) "Kodi Sub: ON" else "Kodi Sub: OFF"
+                } else {
+                    if (on) "DLNA CC: ON" else "DLNA CC: OFF"
+                }
+            }
+        }
+        val kodiTracksJob = lifecycleScope.launch {
+            repo.kodiTracks.collect { st ->
+                if (!isKodi) return@collect
+                if (st == null) {
+                    b.trKodiAudioBtn.text = "Audio Track: Play video in Kodi first ▾"
+                    b.trKodiSubBtn.text = "Subtitle Track: Play video in Kodi first ▾"
+                } else {
+                    val curAud = st.audioTracks.firstOrNull { it.index == st.activeAudioIdx }
+                    b.trKodiAudioBtn.text = "Audio (${st.audioTracks.size}): ${curAud?.displayLabel() ?: "Default"} ▾"
+                    val curSub = st.subtitleTracks.firstOrNull { it.index == st.activeSubIdx }
+                    val subTxt = if (!st.subtitleEnabled) "OFF" else (curSub?.displayLabel() ?: "Default")
+                    b.trKodiSubBtn.text = "Subtitle (${st.subtitleTracks.size}): $subTxt ▾"
+                }
+            }
+        }
+
+        fun openKodiAudioPicker() {
+            val st = repo.kodiTracks.value
+            if (st == null || st.audioTracks.isEmpty()) {
+                repo.refreshKodiTracks { loaded ->
+                    runOnUiThread {
+                        if (loaded == null || loaded.audioTracks.isEmpty()) {
+                            Toast.makeText(this, "No active Kodi video/audio tracks found yet", Toast.LENGTH_SHORT).show()
+                        } else {
+                            openKodiAudioPicker()
+                        }
+                    }
+                }
+                return
+            }
+            val labels = st.audioTracks.map { it.displayLabel() }.toTypedArray()
+            val cur = st.audioTracks.indexOfFirst { it.index == st.activeAudioIdx }.takeIf { it >= 0 } ?: 0
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Select Kodi Audio Track")
+                .setSingleChoiceItems(labels, cur) { d, which ->
+                    val chosen = st.audioTracks[which]
+                    repo.selectKodiAudioTrack(chosen.index) { msg ->
+                        runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+                    }
+                    d.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        fun openKodiSubPicker() {
+            val st = repo.kodiTracks.value
+            if (st == null) {
+                repo.refreshKodiTracks { loaded ->
+                    runOnUiThread {
+                        if (loaded == null) {
+                            Toast.makeText(this, "No active Kodi playback found yet", Toast.LENGTH_SHORT).show()
+                        } else {
+                            openKodiSubPicker()
+                        }
+                    }
+                }
+                return
+            }
+            val labels = (listOf("OFF (Disable Subtitles)") + st.subtitleTracks.map { it.displayLabel() }).toTypedArray()
+            val cur = if (!st.subtitleEnabled) {
+                0
+            } else {
+                val i = st.subtitleTracks.indexOfFirst { it.index == st.activeSubIdx }
+                if (i >= 0) i + 1 else 0
+            }
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Select Kodi Subtitle Track")
+                .setSingleChoiceItems(labels, cur) { d, which ->
+                    if (which == 0) {
+                        repo.setSubtitles(false)
+                    } else {
+                        val chosen = st.subtitleTracks[which - 1]
+                        repo.selectKodiSubtitleTrack(chosen.index) { msg ->
+                            runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+                        }
+                    }
+                    d.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        b.trKodiAudioBtn.setOnClickListener { openKodiAudioPicker() }
+        b.trKodiSubBtn.setOnClickListener { openKodiSubPicker() }
+        b.trKodiLaunchBtn.setOnClickListener {
+            repo.launchKodiOnTv { msg ->
+                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+            }
+        }
+        b.trKodiRefreshBtn.setOnClickListener {
+            repo.refreshKodiTracks { st ->
+                runOnUiThread {
+                    val m = if (st != null) "Loaded ${st.audioTracks.size} audio, ${st.subtitleTracks.size} subtitle tracks" else "Kodi is not actively playing a video"
+                    Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+                }
             }
         }
 
@@ -479,11 +632,21 @@ class MainActivity : AppCompatActivity() {
             repo.pairOrReconnectSsap(forceRepair = force)
         }
         b.trCcToggle.setOnClickListener { repo.setSubtitles(!repo.subsOn.value) }
-        b.trOpenBar.setOnClickListener { repo.sendTvButton("DOWN") }
-        b.trCcKey.setOnClickListener { repo.sendTvButton("CC") }
-        b.trAudioKey.setOnClickListener { repo.sendTvButton("SAP") }
-        b.trInfoKey.setOnClickListener { repo.sendTvButton("INFO") }
-        b.trMenuKey.setOnClickListener { repo.sendTvButton("MENU") }
+        b.trOpenBar.setOnClickListener {
+            if (isKodi) repo.sendKodiInput("MENU") else repo.sendTvButton("DOWN")
+        }
+        b.trCcKey.setOnClickListener {
+            if (isKodi) openKodiSubPicker() else repo.sendTvButton("CC")
+        }
+        b.trAudioKey.setOnClickListener {
+            if (isKodi) openKodiAudioPicker() else repo.sendTvButton("SAP")
+        }
+        b.trInfoKey.setOnClickListener {
+            if (isKodi) repo.sendKodiInput("INFO") else repo.sendTvButton("INFO")
+        }
+        b.trMenuKey.setOnClickListener {
+            if (isKodi) repo.sendKodiInput("MENU") else repo.sendTvButton("MENU")
+        }
 
         fun applyCapSize(sz: String) {
             repo.setSystemCaptionSize(sz) { msg ->
@@ -494,19 +657,49 @@ class MainActivity : AppCompatActivity() {
         b.trSizeStd.setOnClickListener { applyCapSize("standard") }
         b.trSizeLarge.setOnClickListener { applyCapSize("large") }
 
-        b.trUp.setOnClickListener { repo.sendTvButton("UP") }
-        b.trDown.setOnClickListener { repo.sendTvButton("DOWN") }
-        b.trLeft.setOnClickListener { repo.sendTvButton("LEFT") }
-        b.trRight.setOnClickListener { repo.sendTvButton("RIGHT") }
-        b.trOk.setOnClickListener { repo.sendTvButton("ENTER") }
-        b.trBack.setOnClickListener { repo.sendTvButton("BACK") }
-        b.trExit.setOnClickListener { repo.sendTvButton("EXIT") }
+        b.trUp.setOnClickListener { if (isKodi) repo.sendKodiInput("UP") else repo.sendTvButton("UP") }
+        b.trDown.setOnClickListener { if (isKodi) repo.sendKodiInput("DOWN") else repo.sendTvButton("DOWN") }
+        b.trLeft.setOnClickListener { if (isKodi) repo.sendKodiInput("LEFT") else repo.sendTvButton("LEFT") }
+        b.trRight.setOnClickListener { if (isKodi) repo.sendKodiInput("RIGHT") else repo.sendTvButton("RIGHT") }
+        b.trOk.setOnClickListener { if (isKodi) repo.sendKodiInput("ENTER") else repo.sendTvButton("ENTER") }
+        b.trBack.setOnClickListener { if (isKodi) repo.sendKodiInput("BACK") else repo.sendTvButton("BACK") }
+        b.trExit.setOnClickListener { if (isKodi) repo.sendKodiInput("HOME") else repo.sendTvButton("EXIT") }
 
         dlg.setOnDismissListener {
             statusJob.cancel()
             subJob.cancel()
+            kodiTracksJob.cancel()
         }
         dlg.show()
+    }
+
+    private fun showPlayerModeDialog() {
+        val modes = arrayOf("LG Media Player (Built-in DLNA)", "Kodi on LG TV (JSON-RPC + SSAP Auto-Launch)")
+        val curIdx = if (repo.isKodiMode()) 1 else 0
+        MaterialAlertDialogBuilder(this)
+            .setTitle("TV Player Mode")
+            .setSingleChoiceItems(modes, curIdx) { dlg, which ->
+                val targetMode = if (which == 1) "KODI" else "DLNA"
+                repo.setPlayerMode(targetMode)
+                Toast.makeText(
+                    this,
+                    if (targetMode == "KODI") "Switched to Kodi Mode" else "Switched to LG Media Player",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                dlg.dismiss()
+            }
+            .setNeutralButton("Test Kodi HTTP") { _, _ ->
+                repo.testKodiConnection { _, msg ->
+                    runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+                }
+            }
+            .setPositiveButton("Launch Kodi") { _, _ ->
+                repo.launchKodiOnTv { msg ->
+                    runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun showTvPickerSheet() {
@@ -635,18 +828,113 @@ class MainActivity : AppCompatActivity() {
         val v = layoutInflater.inflate(R.layout.dialog_settings, null)
         val connEt = v.findViewById<EditText>(R.id.set_conns)
         val chunkEt = v.findViewById<EditText>(R.id.set_chunk)
+        val readAheadEt = v.findViewById<EditText>(R.id.set_read_ahead_mb)
+        val cacheGbEt = v.findViewById<EditText>(R.id.set_cache_gb)
+        val autoCleanBtn = v.findViewById<MaterialButton>(R.id.set_autoclean_btn)
+        val cacheStatusTv = v.findViewById<TextView>(R.id.set_cache_status)
+        val clearCacheBtn = v.findViewById<MaterialButton>(R.id.set_clear_cache_btn)
         val autoSw = v.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.set_autoplay)
+        val playerModeBtn = v.findViewById<MaterialButton>(R.id.set_player_mode_btn)
+        val kodiPortEt = v.findViewById<EditText>(R.id.set_kodi_port)
+        val kodiUserEt = v.findViewById<EditText>(R.id.set_kodi_user)
+        val kodiPassEt = v.findViewById<EditText>(R.id.set_kodi_pass)
+
         connEt.setText(repo.settings.connections.toString())
         chunkEt.setText(repo.settings.chunkMb.toString())
+        readAheadEt.setText(repo.settings.readAheadMb.toString())
+        cacheGbEt.setText(repo.settings.cacheMaxGb.toString())
         autoSw.isChecked = repo.settings.autoplay
+        kodiPortEt.setText(repo.settings.kodiPort.toString())
+        kodiUserEt.setText(repo.settings.kodiUser)
+        kodiPassEt.setText(repo.settings.kodiPass)
+
+        var chosenMode = repo.settings.playerMode
+        fun refreshModeBtn() {
+            playerModeBtn.text = if (chosenMode.equals("KODI", ignoreCase = true)) {
+                "Player: Kodi on LG TV (JSON-RPC) ▾"
+            } else {
+                "Player: LG Media Player (DLNA) ▾"
+            }
+        }
+        refreshModeBtn()
+        playerModeBtn.setOnClickListener {
+            val labels = arrayOf("LG Media Player (DLNA)", "Kodi on LG TV (JSON-RPC)")
+            val cur = if (chosenMode.equals("KODI", ignoreCase = true)) 1 else 0
+            MaterialAlertDialogBuilder(this)
+                .setTitle("TV Player Mode")
+                .setSingleChoiceItems(labels, cur) { dlg, which ->
+                    chosenMode = if (which == 1) "KODI" else "DLNA"
+                    refreshModeBtn()
+                    dlg.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        var chosenDays = repo.settings.cacheAutoCleanDays
+        val dayChoices = listOf(0, 1, 3, 7, 14, 30)
+        val dayLabels = arrayOf("Never (manual only)", "After 1 day", "After 3 days", "After 7 days (default)", "After 14 days", "After 30 days")
+        fun formatDaysLabel(d: Int): String = when {
+            d <= 0 -> "Auto-Clean Cache: Never ▾"
+            d == 1 -> "Auto-Clean Cache: After 1 day ▾"
+            else -> "Auto-Clean Cache: After $d days ▾"
+        }
+        autoCleanBtn.text = formatDaysLabel(chosenDays)
+
+        autoCleanBtn.setOnClickListener {
+            val curIdx = dayChoices.indexOf(chosenDays).takeIf { it >= 0 } ?: 3
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Auto-Clean Cached Files")
+                .setSingleChoiceItems(dayLabels, curIdx) { dlg, which ->
+                    chosenDays = dayChoices[which]
+                    autoCleanBtn.text = formatDaysLabel(chosenDays)
+                    dlg.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        fun refreshCacheStatsLabel() {
+            val st = repo.getCacheStats()
+            val usedText = when {
+                st.usedBytes >= 1024L * 1024L * 1024L -> String.format("%.2f GB", st.usedBytes / (1024.0 * 1024.0 * 1024.0))
+                else -> String.format("%.1f MB", st.usedBytes / (1024.0 * 1024.0))
+            }
+            val capGb = cacheGbEt.text.toString().toFloatOrNull() ?: repo.settings.cacheMaxGb
+            val capText = if (capGb <= 0f) "OFF" else String.format("%.1f GB", capGb)
+            cacheStatusTv.text = "Cached on disk: $usedText / $capText (${st.fileCount} chunks)"
+        }
+        refreshCacheStatsLabel()
+
+        clearCacheBtn.setOnClickListener {
+            repo.clearDiskCache()
+            refreshCacheStatsLabel()
+            Toast.makeText(this, "Disk cache cleared", Toast.LENGTH_SHORT).show()
+        }
 
         MaterialAlertDialogBuilder(this)
-            .setTitle("Streaming & Playback Settings")
+            .setTitle("Streaming & Cache Settings")
             .setView(v)
             .setPositiveButton("Apply") { _, _ ->
                 val conns = connEt.text.toString().toIntOrNull() ?: 6
                 val chunk = chunkEt.text.toString().toFloatOrNull() ?: 2.0f
-                repo.updateSettings(conns, chunk, autoSw.isChecked)
+                val readAhead = readAheadEt.text.toString().toIntOrNull() ?: 384
+                val cacheGb = cacheGbEt.text.toString().toFloatOrNull() ?: 10.0f
+                val kodiPort = kodiPortEt.text.toString().toIntOrNull() ?: 8080
+                val kodiUser = kodiUserEt.text.toString()
+                val kodiPass = kodiPassEt.text.toString()
+                repo.updateSettings(
+                    connections = conns,
+                    chunkMb = chunk,
+                    autoplay = autoSw.isChecked,
+                    cacheMaxGb = cacheGb,
+                    cacheAutoCleanDays = chosenDays,
+                    readAheadMb = readAhead,
+                    playerMode = chosenMode,
+                    kodiPort = kodiPort,
+                    kodiUser = kodiUser,
+                    kodiPass = kodiPass,
+                )
             }
             .setNegativeButton("Cancel", null)
             .show()
