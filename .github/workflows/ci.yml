@@ -90,6 +90,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download Windows EXE artifact
         uses: actions/download-artifact@v4
         with:
@@ -102,12 +104,69 @@ jobs:
           name: lg-cast-player-android
           path: release-assets
 
+      - name: Extract Release Notes from CHANGELOG.md
+        id: notes
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+        run: |
+          python - << 'EOF'
+          import os, pathlib, re
+
+          tag = os.environ["TAG"].strip()
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"(?ms)^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text)
+          body = m.group(1).strip() if m else ""
+          body = re.sub(r"\n+---\s*$", "", body).strip()
+          pathlib.Path("release-notes.md").write_text(body + "\n" if body else "", encoding="utf-8")
+          print(f"Extracted {len(body)} chars for {tag}")
+          EOF
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
           name: LG Cast Player ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+          body_path: release-notes.md
           generate_release_notes: true
           files: |
             release-assets/LG-Cast-Player-Windows.exe
             release-assets/LG-Cast-Player-Android.apk
+
+      - name: Backfill Changelog Notes on Past Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python - << 'EOF'
+          import json, os, pathlib, re, urllib.request
+
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          sections = {}
+          for m in re.finditer(r"(?ms)^## \[(v[^\]]+)\][^\n]*\n(.*?)(?=^## \[|\Z)", text):
+              body = re.sub(r"\n+---\s*$", "", m.group(2).strip()).strip()
+              if body:
+                  sections[m.group(1)] = body
+
+          headers = {
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "lg-cast-player-ci",
+          }
+          req = urllib.request.Request(f"https://api.github.com/repos/{os.environ['REPO']}/releases", headers=headers)
+          with urllib.request.urlopen(req, timeout=15) as r:
+              releases = json.loads(r.read().decode())
+
+          for rel in releases:
+              tag = rel.get("tag_name")
+              cur_body = (rel.get("body") or "").strip()
+              if tag in sections and (not cur_body or cur_body.startswith("**Full Changelog**:")):
+                  payload = json.dumps({"body": sections[tag]}).encode("utf-8")
+                  patch = urllib.request.Request(
+                      f"https://api.github.com/repos/{os.environ['REPO']}/releases/{rel['id']}",
+                      data=payload,
+                      headers={**headers, "Content-Type": "application/json"},
+                      method="PATCH",
+                  )
+                  with urllib.request.urlopen(patch, timeout=15) as pr:
+                      print(f"Updated {tag} release notes -> HTTP {pr.status}")
+          EOF
