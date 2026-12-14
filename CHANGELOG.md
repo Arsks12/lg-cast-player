@@ -4,6 +4,27 @@ All notable changes to **LG Cast Player** (Windows & Android) are documented in 
 
 ---
 
+## [v1.2.1] — 2026-12-14
+
+### Fixed
+- **False `BUFFERING` / Idle Transport State Bug (Android):**
+  - Fixed empty/idle playlists and post-stop states showing a phantom `BUFFERING` spinner and red Pause button (`||`) when LG TV reported `LG_TRANSITIONING`, `TRANSITIONING`, or unrelated external playback (`DlnaController.kt`, `MainActivity.kt`, `CastService.kt`, `CastRepository.kt`).
+  - Added `manualStopAtMs` 6-second teardown grace window, `trackIsOurs` URI ownership checks, early idle exit when the queue is empty, and explicit idle resets in `closePlaylist`, `updateTabEpisodes`, and `stopPlayback`.
+  - Gated `playing` and `buffering` indicators on having an active episode (`ep != null`), and reset the Full Player sheet cleanly to `Nothing Playing` / `00:00:00` when idle.
+- **DLNA `UPnP 501` / `701` Play Failures & Auto-Play Stalls (Android & Windows):**
+  - Retried transient `501` / `701` / `402` errors across `SetAVTransportURI` and `Play`, added TV `PLAYING` convergence checks and LG webOS SSAP `sendMediaPlay()` fallback, and added automatic TV launch nudges when webOS pauses at `00:00` during initial buffering (`DlnaController.kt`, `playback.py`).
+  - Prevented `togglePlayPause` from sending conflicting `Pause` commands while buffering/no track is active (`CastRepository.kt`).
+- **Episode Switching Race (`TrackURI` Bouncing):**
+  - Replaced unpreempted play launches with monotonically increasing `playGeneration`, cancelled `playJob`, and a 2-hit `TrackURI` confirmation + 15s grace window so stale TV polls never bounce between episodes mid-load (`CastRepository.kt`, `DlnaController.kt`).
+
+### Changed
+- **Fast Startup Proxy & Code Consolidation (Android):**
+  - Added progressive worker ramp-up and direct single-stream bypass for short initial reads in `ConcurrentProxyServer.kt`, preventing 12-connection startup starvation.
+  - Consolidated duplicated dialogs, menus, SSDP workers, DLNA retry/idle state helpers, SSAP launch helpers, and RecyclerView `ViewBinding` across `MainActivity.kt`, `CastRepository.kt`, `DlnaController.kt`, and `ConcurrentProxyServer.kt`.
+  - Updated Android version metadata to `versionCode 5` / `versionName 1.2.1` (`android/app/build.gradle`).
+
+---
+
 ## [v1.2.0] — 2026-12-14
 
 ### Changed

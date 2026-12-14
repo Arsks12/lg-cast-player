@@ -81,8 +81,8 @@ class CastService : Service() {
                 val tab = tabs.firstOrNull { it.plId == plId }
                 val ep = tab?.episodes?.getOrNull(snap.currentIdx)
                 val title = ep?.title ?: (dev?.friendlyName ?: "LG Cast Player")
-                val playing = snap.state in listOf("PLAYING", "LG_TRANSITIONING")
-                val buffering = snap.isBuffering || snap.state in listOf("TRANSITIONING", "LG_TRANSITIONING", "BUFFERING")
+                val playing = ep != null && snap.state == "PLAYING"
+                val buffering = ep != null && (snap.isBuffering || snap.state in listOf("TRANSITIONING", "LG_TRANSITIONING", "BUFFERING"))
                 val sub = if (ep != null) {
                     "${tab.title} • ${ep.index}/${tab.episodes.size} • ${snap.relTime} / ${snap.duration}"
                 } else {

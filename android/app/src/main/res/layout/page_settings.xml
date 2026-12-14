@@ -1024,7 +1024,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
             android:gravity="center"
-            android:text="LG Cast Player v1.1.1 • Built-in HTTP Range Proxy &amp; Kodi RPC"
+            android:text="LG Cast Player v1.2.1 • Built-in HTTP Range Proxy &amp; Kodi RPC"
             android:textColor="@color/fg_muted"
             android:textSize="12sp" />
 

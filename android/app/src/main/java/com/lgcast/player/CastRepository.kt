@@ -12,6 +12,7 @@ import okhttp3.Request
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -107,7 +108,11 @@ class CastRepository private constructor(private val appContext: Context) {
     val ssapStatus: StateFlow<SsapStatus> = ssap.status
 
     private val playPauseMutex = Mutex()
+    private val deviceLock = Any()
+    private val logLock = Any()
     private val devRenewMutex = Mutex()
+    @Volatile
+    private var playJob: Job? = null
     private val devHttp = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
@@ -151,10 +156,12 @@ class CastRepository private constructor(private val appContext: Context) {
         val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         val line = "[$stamp] $msg"
         Log.i("LGCast", line)
-        val cur = _logs.value.toMutableList()
-        cur.add(line)
-        if (cur.size > 250) cur.removeAt(0)
-        _logs.value = cur
+        synchronized(logLock) {
+            val cur = _logs.value.toMutableList()
+            cur.add(line)
+            if (cur.size > 250) cur.removeAt(0)
+            _logs.value = cur
+        }
     }
 
     @Volatile
@@ -194,7 +201,7 @@ class CastRepository private constructor(private val appContext: Context) {
     fun stopServer() {
         saveState()
         val oldCtrl: PlaylistPlaybackController?
-        synchronized(this) {
+        synchronized(deviceLock) {
             oldCtrl = playbackController
             playbackController = null
             dlnaClient = null
@@ -220,8 +227,15 @@ class CastRepository private constructor(private val appContext: Context) {
         }
     }
 
+    @Volatile
+    private var lastRestoreAtMs = 0L
+
     fun restoreLastTvIfNeeded() {
-        if (_selectedDevice.value != null) return
+        synchronized(deviceLock) {
+            val now = System.currentTimeMillis()
+            if (_selectedDevice.value != null || (now - lastRestoreAtMs) < 5_000L) return
+            lastRestoreAtMs = now
+        }
         val lastIp = settings.lastTvIp?.trim()
         if (!lastIp.isNullOrEmpty()) {
             connectByIp(lastIp)
@@ -286,16 +300,18 @@ class CastRepository private constructor(private val appContext: Context) {
     }
 
     fun selectDevice(dev: DlnaDevice) {
-        val prevDev = _selectedDevice.value
-        if (prevDev != null && prevDev.ip == dev.ip && prevDev.avTransportUrl == dev.avTransportUrl && playbackController != null) {
-            return
-        }
-        _selectedDevice.value = dev
-        if (serverStarted) refreshServerIp(dev.ip)
-        settings.lastTvIp = dev.ip
-        saveState()
+        synchronized(deviceLock) {
+            val prevDev = _selectedDevice.value
+            if (prevDev != null && prevDev.ip == dev.ip && prevDev.avTransportUrl == dev.avTransportUrl && playbackController != null) {
+                return
+            }
+            _selectedDevice.value = dev
+            if (serverStarted) refreshServerIp(dev.ip)
+            settings.lastTvIp = dev.ip
+            saveState()
 
-        rebuildPlaybackController(dev)
+            rebuildPlaybackController(dev)
+        }
         val modeName = if (isKodiMode()) "Kodi mode" else "LG Media Player mode"
         log("Connected to ${dev.friendlyName} (${dev.ip}) • $modeName")
         if (ssap.hasSavedKey(dev.ip)) {
@@ -322,63 +338,72 @@ class CastRepository private constructor(private val appContext: Context) {
     }
 
     private fun rebuildPlaybackController(dev: DlnaDevice, stopPrevious: Boolean = false) {
-        val oldCtrl = playbackController
-        playbackController = null
-        oldCtrl?.shutdown()
-        if (stopPrevious && oldCtrl != null) {
-            scope.launch { runCatching { oldCtrl.stop() } }
+        var createdCtrl: PlaylistPlaybackController? = null
+        synchronized(deviceLock) {
+            val oldCtrl = playbackController
+            playbackController = null
+            oldCtrl?.shutdown()
+            if (stopPrevious && oldCtrl != null) {
+                scope.launch { runCatching { oldCtrl.stop() } }
+            }
+
+            val dlna = if (dev.avTransportUrl.isNotBlank()) DlnaClient(dev) else null
+            dlnaClient = dlna
+
+            val kodi = KodiClient(
+                ip = dev.ip,
+                portProvider = { settings.kodiPort },
+                userProvider = { settings.kodiUser },
+                passProvider = { settings.kodiPass },
+                ensureKodiRunning = { ensureKodiOpenViaSsap(dev.ip) },
+                onLog = { log(it) },
+            )
+            kodiClient = kodi
+
+            val transport: TvPlayerTransport = if (isKodiMode() || dlna == null) kodi else dlna
+
+            val pTab = getTab(_playingPlId.value) ?: getViewTab()
+            val initialIdx = _playback.value.currentIdx.coerceIn(0, maxOf(0, pTab.episodes.lastIndex))
+            val ctrl = PlaylistPlaybackController(
+                dlna = transport,
+                baseUrl = baseUrl,
+                metaCache = metaCache,
+                onState = { snap ->
+                    if (playbackController !== createdCtrl) return@PlaylistPlaybackController
+                    val prev = _playback.value
+                    val kept = if (
+                        snap.state in listOf("STOPPED", "NO_MEDIA_PRESENT") &&
+                        snap.relSec == 0 &&
+                        prev.plId == snap.plId &&
+                        prev.currentIdx == snap.currentIdx &&
+                        prev.relSec > 0
+                    ) {
+                        snap.copy(
+                            relSec = prev.relSec,
+                            durSec = prev.durSec,
+                            relTime = prev.relTime,
+                            duration = prev.duration,
+                        )
+                    } else {
+                        snap
+                    }
+                    _playback.value = kept
+                },
+                onLog = { log(it) },
+                onProgress = { ep, relSec, durSec, finished ->
+                    if (playbackController === createdCtrl) {
+                        recordEpisodeProgress(ep, relSec, durSec, finished)
+                    }
+                },
+                onPlayFallback = { if (!isKodiMode()) ssap.sendMediaPlay() else false },
+            )
+            createdCtrl = ctrl
+            ctrl.autoplay = settings.autoplay
+            ctrl.updatePlaylist(pTab.episodes, pTab.plId)
+            ctrl.setInitialIndex(initialIdx)
+            playbackController = ctrl
+            ctrl.startMonitor()
         }
-
-        val dlna = if (dev.avTransportUrl.isNotBlank()) DlnaClient(dev) else null
-        dlnaClient = dlna
-
-        val kodi = KodiClient(
-            ip = dev.ip,
-            portProvider = { settings.kodiPort },
-            userProvider = { settings.kodiUser },
-            passProvider = { settings.kodiPass },
-            ensureKodiRunning = { ensureKodiOpenViaSsap(dev.ip) },
-            onLog = { log(it) },
-        )
-        kodiClient = kodi
-
-        val transport: TvPlayerTransport = if (isKodiMode() || dlna == null) kodi else dlna
-
-        val pTab = getTab(_playingPlId.value) ?: getViewTab()
-        val initialIdx = _playback.value.currentIdx.coerceIn(0, maxOf(0, pTab.episodes.lastIndex))
-        val ctrl = PlaylistPlaybackController(
-            dlna = transport,
-            baseUrl = baseUrl,
-            metaCache = metaCache,
-            onState = { snap ->
-                val prev = _playback.value
-                val kept = if (
-                    snap.state in listOf("STOPPED", "NO_MEDIA_PRESENT") &&
-                    snap.relSec == 0 &&
-                    prev.plId == snap.plId &&
-                    prev.currentIdx == snap.currentIdx &&
-                    prev.relSec > 0
-                ) {
-                    snap.copy(
-                        relSec = prev.relSec,
-                        durSec = prev.durSec,
-                        relTime = prev.relTime,
-                        duration = prev.duration,
-                    )
-                } else {
-                    snap
-                }
-                _playback.value = kept
-            },
-            onLog = { log(it) },
-            onProgress = { ep, relSec, durSec, finished -> recordEpisodeProgress(ep, relSec, durSec, finished) },
-        ).apply {
-            autoplay = settings.autoplay
-            updatePlaylist(pTab.episodes, pTab.plId)
-            setInitialIndex(initialIdx)
-            startMonitor()
-        }
-        playbackController = ctrl
     }
 
     private suspend fun ensureKodiOpenViaSsap(tvIp: String) {
@@ -433,9 +458,8 @@ class CastRepository private constructor(private val appContext: Context) {
         log(if (norm == "KODI") "Switched Player Mode → Kodi on LG TV" else "Switched Player Mode → LG Media Player (DLNA)")
     }
 
-    fun launchKodiOnTv(onDone: ((String) -> Unit)? = null) {
-        val dev = _selectedDevice.value
-        if (dev == null) {
+    private fun launchViaSsap(onDone: ((String) -> Unit)? = null, task: suspend (DlnaDevice) -> Result<String>) {
+        val dev = _selectedDevice.value ?: run {
             val msg = "Select an LG TV first."
             log(msg)
             onDone?.invoke(msg)
@@ -443,51 +467,39 @@ class CastRepository private constructor(private val appContext: Context) {
         }
         if (ssap.status.value.state != SsapState.PAIRED) {
             ssap.connect(dev.ip)
-            val msg = "Pairing TV Remote first — click Allow on TV screen, then tap Launch Kodi again."
+            val msg = "Pairing TV Remote first — click Allow on TV screen, then try again."
             log(msg)
             onDone?.invoke(msg)
             return
         }
         scope.launch {
-            val appId = ssap.findInstalledAppId("kodi", "org.xbmc.kodi")
-            val res = ssap.launchApp(appId)
-            val msg = res.getOrElse { it.message ?: "Failed to launch Kodi" }
+            val msg = task(dev).getOrElse { it.message ?: "TV command failed" }
             log(msg)
             onDone?.invoke(msg)
         }
     }
 
+    fun launchKodiOnTv(onDone: ((String) -> Unit)? = null) = launchViaSsap(onDone) {
+        ssap.launchApp(ssap.findInstalledAppId("kodi", "org.xbmc.kodi"))
+    }
+
     fun testKodiConnection(onDone: (Boolean, String) -> Unit) {
-        val dev = _selectedDevice.value
-        if (dev == null) {
-            onDone(false, "Select or add your LG TV IP first.")
-            return
-        }
+        val dev = _selectedDevice.value ?: return onDone(false, "Select or add your LG TV IP first.")
         scope.launch {
-            val kc = KodiClient(
-                ip = dev.ip,
-                portProvider = { settings.kodiPort },
-                userProvider = { settings.kodiUser },
-                passProvider = { settings.kodiPass },
-            )
-            val msg = runCatching {
+            val res = runCatching {
+                val kc = KodiClient(dev.ip, { settings.kodiPort }, { settings.kodiUser }, { settings.kodiPass })
                 if (kc.ping()) {
                     true to "Connected to Kodi at ${dev.ip}:${settings.kodiPort}"
                 } else {
                     false to "No response at ${dev.ip}:${settings.kodiPort}. Open Kodi on TV and enable Settings → Services → Control → Allow remote control via HTTP."
                 }
-            }.getOrElse { e ->
-                false to (e.message ?: "Connection failed")
-            }
-            onDone(msg.first, msg.second)
+            }.getOrElse { e -> false to (e.message ?: "Connection failed") }
+            onDone(res.first, res.second)
         }
     }
 
     fun refreshKodiTracks(onDone: ((KodiTrackState?) -> Unit)? = null) {
-        val kc = kodiClient ?: run {
-            onDone?.invoke(null)
-            return
-        }
+        val kc = kodiClient ?: return run { onDone?.invoke(null) }
         scope.launch {
             val st = runCatching { kc.getTracks() }.getOrNull()
             _kodiTracks.value = st
@@ -496,42 +508,27 @@ class CastRepository private constructor(private val appContext: Context) {
         }
     }
 
-    fun selectKodiAudioTrack(index: Int, onDone: ((String) -> Unit)? = null) {
+    private fun runKodiTrackCmd(label: String, onDone: ((String) -> Unit)?, cmd: KodiClient.() -> Unit) {
         val kc = kodiClient ?: return
         scope.launch {
-            runCatching {
-                kc.setAudioStream(index)
+            val msg = runCatching {
+                kc.cmd()
                 _kodiTracks.value = kc.getTracks()
-                "Audio track switched"
-            }.onSuccess {
-                log(it)
-                onDone?.invoke(it)
-            }.onFailure { e ->
-                val m = "Audio switch failed: ${e.message}"
-                log(m)
-                onDone?.invoke(m)
-            }
+                label
+            }.getOrElse { "$label failed: ${it.message}" }
+            log(msg)
+            onDone?.invoke(msg)
         }
     }
 
-    fun selectKodiSubtitleTrack(index: Int, onDone: ((String) -> Unit)? = null) {
-        val kc = kodiClient ?: return
-        scope.launch {
-            runCatching {
-                kc.setSubtitleTrack(index)
-                _subsOn.value = true
-                _kodiTracks.value = kc.getTracks()
-                "Subtitle track switched"
-            }.onSuccess {
-                log(it)
-                onDone?.invoke(it)
-            }.onFailure { e ->
-                val m = "Subtitle switch failed: ${e.message}"
-                log(m)
-                onDone?.invoke(m)
-            }
+    fun selectKodiAudioTrack(index: Int, onDone: ((String) -> Unit)? = null) =
+        runKodiTrackCmd("Audio track switched", onDone) { setAudioStream(index) }
+
+    fun selectKodiSubtitleTrack(index: Int, onDone: ((String) -> Unit)? = null) =
+        runKodiTrackCmd("Subtitle track switched", onDone) {
+            setSubtitleTrack(index)
+            _subsOn.value = true
         }
-    }
 
     fun sendKodiInput(action: String) {
         val kc = kodiClient ?: return
@@ -576,15 +573,25 @@ class CastRepository private constructor(private val appContext: Context) {
     fun closePlaylist(plId: Int) {
         val list = _playlists.value.toMutableList()
         if (list.size <= 1) {
-            list[0] = PlaylistTab(list[0].plId, "Playlist 1")
+            val soleId = list[0].plId
+            list[0] = PlaylistTab(soleId, "Playlist 1")
             _playlists.value = list
-            _viewPlId.value = list[0].plId
+            _viewPlId.value = soleId
+            _playingPlId.value = null
+            desiredPlaying = false
+            playbackController?.updatePlaylist(emptyList(), soleId)
+            _playback.value = PlaybackSnapshot(plId = soleId)
         } else {
             val removed = list.firstOrNull { it.plId == plId }
             list.removeAll { it.plId == plId }
             _playlists.value = list
             if (_viewPlId.value == plId) _viewPlId.value = list.first().plId
-            if (_playingPlId.value == plId) _playingPlId.value = null
+            if (_playingPlId.value == plId) {
+                _playingPlId.value = null
+                desiredPlaying = false
+                playbackController?.updatePlaylist(emptyList(), list.first().plId)
+                _playback.value = PlaybackSnapshot(plId = list.first().plId)
+            }
             if (removed != null) log("Closed '${removed.title}'")
         }
         syncPlaylistsToDms()
@@ -612,6 +619,11 @@ class CastRepository private constructor(private val appContext: Context) {
         syncPlaylistsToDms()
         if (_playingPlId.value == plId) {
             playbackController?.updatePlaylist(reindexed, plId)
+            if (reindexed.isEmpty()) {
+                _playingPlId.value = null
+                desiredPlaying = false
+                _playback.value = PlaybackSnapshot(plId = plId)
+            }
         }
         saveState()
     }
@@ -715,6 +727,26 @@ class CastRepository private constructor(private val appContext: Context) {
         }
     }
 
+    private fun launchEpisodeOp(
+        ctrl: PlaylistPlaybackController,
+        onError: ((Exception) -> Unit)? = null,
+        block: suspend PlaylistPlaybackController.() -> Unit,
+    ) {
+        ctrl.bumpGenerationForPreempt()
+        playJob?.cancel()
+        playJob = scope.launch {
+            playPauseMutex.withLock {
+                try {
+                    ctrl.block()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onError?.invoke(e) ?: log("Error: ${e.message}")
+                }
+            }
+        }
+    }
+
     fun playEpisode(plId: Int, oneBasedIdx: Int, fromStart: Boolean = false) {
         val ctrl = playbackController
         val tab = getTab(plId)
@@ -723,12 +755,9 @@ class CastRepository private constructor(private val appContext: Context) {
             return
         }
         val ep = tab.episodes[oneBasedIdx - 1]
-        if (fromStart) {
-            settings.positions.remove(ep.url)
-        }
+        if (fromStart) settings.positions.remove(ep.url)
         val saved = if (fromStart) 0 else getSavedPosition(ep.url)
-        val tabIdx = _playlists.value.indexOfFirst { it.plId == plId }.takeIf { it >= 0 } ?: 0
-        settings.lastPlIndex = tabIdx
+        settings.lastPlIndex = _playlists.value.indexOfFirst { it.plId == plId }.takeIf { it >= 0 } ?: 0
         settings.lastEpIndex = oneBasedIdx - 1
         saveState()
 
@@ -736,16 +765,27 @@ class CastRepository private constructor(private val appContext: Context) {
         dms.activePlId = plId
         desiredPlaying = true
         ctrl.updatePlaylist(tab.episodes, plId)
-        scope.launch {
-            try {
-                ctrl.playEpisode(oneBasedIdx, saved)
-            } catch (e: Exception) {
-                desiredPlaying = false
-                _playback.value = _playback.value.copy(state = "STOPPED", isBuffering = false)
-                val msg = e.message ?: "Playback failed"
-                log("Play error: $msg")
-                _errors.tryEmit(msg)
-            }
+        launchEpisodeOp(ctrl, onError = { e ->
+            desiredPlaying = false
+            _playback.value = _playback.value.copy(state = "STOPPED", isBuffering = false)
+            val msg = e.message ?: "Playback failed"
+            log("Play error: $msg")
+            _errors.tryEmit(msg)
+        }) { playEpisode(oneBasedIdx, saved) }
+    }
+
+    private suspend fun applyPlayState(ctrl: PlaylistPlaybackController, pause: Boolean) {
+        if (pause) {
+            ctrl.pause()
+            desiredPlaying = false
+            _playback.value = _playback.value.copy(state = "PAUSED_PLAYBACK", isBuffering = false)
+            saveState()
+            log("Paused")
+        } else {
+            desiredPlaying = true
+            ctrl.resume()
+            _playback.value = _playback.value.copy(state = "PLAYING", isBuffering = false)
+            log("Resumed")
         }
     }
 
@@ -754,67 +794,37 @@ class CastRepository private constructor(private val appContext: Context) {
         scope.launch {
             playPauseMutex.withLock {
                 try {
-                    val liveState = runCatching { ctrl.getLiveTransportState().first }
-                        .getOrElse { _playback.value.state }
-                    val trackLoaded = runCatching { ctrl.getLiveTrackUri().isNotBlank() }.getOrElse {
+                    val hasActiveMedia = _playingPlId.value != null && ctrl.episodes.isNotEmpty()
+                    val liveState = if (hasActiveMedia) {
+                        runCatching { ctrl.getLiveTransportState().first }.getOrElse { _playback.value.state }
+                    } else {
+                        "STOPPED"
+                    }
+                    val trackLoaded = hasActiveMedia && runCatching { ctrl.getLiveTrackUri().isNotBlank() }.getOrElse {
                         _playback.value.durSec > 0 || _playback.value.relSec > 0
                     }
-
-                    when (liveState) {
-                        "PLAYING" -> {
-                            ctrl.pause()
-                            desiredPlaying = false
-                            _playback.value = _playback.value.copy(state = "PAUSED_PLAYBACK")
-                            saveState()
-                            log("Paused")
-                        }
-                        "PAUSED_PLAYBACK", "PAUSED" -> {
-                            ctrl.resume()
+                    when {
+                        hasActiveMedia && liveState == "PLAYING" -> applyPlayState(ctrl, pause = true)
+                        hasActiveMedia && (
+                            liveState in listOf("PAUSED_PLAYBACK", "PAUSED", "TRANSITIONING", "LG_TRANSITIONING", "BUFFERING") ||
+                                (trackLoaded && liveState !in listOf("NO_MEDIA_PRESENT", "STOPPED"))
+                            ) -> applyPlayState(ctrl, pause = false)
+                        ctrl.episodes.isNotEmpty() -> {
+                            val ep = ctrl.episodes.getOrNull(ctrl.currentIdx)
+                            _playingPlId.value = ctrl.plId
+                            dms.activePlId = ctrl.plId
                             desiredPlaying = true
-                            _playback.value = _playback.value.copy(state = "PLAYING")
-                            log("Resumed")
+                            ctrl.playEpisode(ctrl.currentIdx + 1, ep?.let { getSavedPosition(it.url) } ?: 0)
                         }
-                        "TRANSITIONING", "LG_TRANSITIONING", "BUFFERING" -> {
-                            if (desiredPlaying) {
-                                ctrl.pause()
-                                desiredPlaying = false
-                                _playback.value = _playback.value.copy(state = "PAUSED_PLAYBACK")
-                                saveState()
-                                log("Paused")
-                            } else {
-                                ctrl.resume()
-                                desiredPlaying = true
-                                _playback.value = _playback.value.copy(state = "PLAYING")
-                                log("Resumed")
-                            }
-                        }
-                        else -> {
-                            if (trackLoaded && liveState != "NO_MEDIA_PRESENT" && liveState != "STOPPED") {
-                                if (desiredPlaying) {
-                                    ctrl.pause()
-                                    desiredPlaying = false
-                                    _playback.value = _playback.value.copy(state = "PAUSED_PLAYBACK")
-                                    saveState()
-                                    log("Paused")
-                                } else {
-                                    ctrl.resume()
-                                    desiredPlaying = true
-                                    _playback.value = _playback.value.copy(state = "PLAYING")
-                                    log("Resumed")
-                                }
-                            } else if (ctrl.episodes.isNotEmpty()) {
-                                val ep = ctrl.episodes.getOrNull(ctrl.currentIdx)
-                                val resumeSec = if (ep != null) getSavedPosition(ep.url) else 0
-                                _playingPlId.value = ctrl.plId
-                                dms.activePlId = ctrl.plId
-                                desiredPlaying = true
-                                ctrl.playEpisode(ctrl.currentIdx + 1, resumeSec)
-                            } else if (getViewTab().episodes.isNotEmpty()) {
-                                playEpisode(getViewTab().plId, 1)
-                            }
-                        }
+                        getViewTab().episodes.isNotEmpty() -> playEpisode(getViewTab().plId, 1)
                     }
                 } catch (e: Exception) {
+                    desiredPlaying = false
+                    val cur = _playback.value
+                    _playback.value = cur.copy(
+                        state = if (cur.state == "TRANSITIONING") "STOPPED" else cur.state,
+                        isBuffering = false,
+                    )
                     log("Error: ${e.message}")
                 }
             }
@@ -824,29 +834,21 @@ class CastRepository private constructor(private val appContext: Context) {
     fun stopPlayback() {
         val ctrl = playbackController ?: return
         desiredPlaying = false
+        _playback.value = _playback.value.copy(state = "STOPPED", status = "OK", isBuffering = false)
         saveState()
-        scope.launch {
-            runCatching { ctrl.stop(); log("Stopped") }.onFailure { log("Error: ${it.message}") }
-        }
+        scope.launch { runCatching { ctrl.stop(); log("Stopped") }.onFailure { log("Error: ${it.message}") } }
     }
 
     fun nextEpisode() {
-        val ctrl = playbackController ?: return
-        scope.launch {
-            runCatching { ctrl.nextEpisode() }.onFailure { log("Error: ${it.message}") }
-        }
+        playbackController?.let { launchEpisodeOp(it) { nextEpisode() } }
     }
 
     fun prevEpisode() {
-        val ctrl = playbackController ?: return
-        scope.launch {
-            runCatching { ctrl.prevEpisode() }.onFailure { log("Error: ${it.message}") }
-        }
+        playbackController?.let { launchEpisodeOp(it) { prevEpisode() } }
     }
 
     fun seekToSeconds(sec: Int) {
-        val ctrl = playbackController ?: return
-        ctrl.requestSeek(sec, debounceMs = 60L)
+        playbackController?.requestSeek(sec, debounceMs = 60L)
     }
 
     fun skipBy(deltaSec: Int) {
@@ -855,35 +857,37 @@ class CastRepository private constructor(private val appContext: Context) {
         ctrl.skipByDelta(deltaSec, fallbackRel = cur.relSec, fallbackDur = cur.durSec)
     }
 
-    fun setVolume(vol: Int) {
+    private fun runRcCmd(
+        errLabel: String,
+        dlnaOp: DlnaClient.() -> Unit,
+        kodiOp: KodiClient.() -> Unit,
+        onOk: (() -> Unit)? = null,
+    ) {
         val dlna = dlnaClient
         val kodi = kodiClient
         if (dlna == null && kodi == null) return
-        val v = vol.coerceIn(0, 100)
-        _volume.value = v to _volume.value.second
         scope.launch {
             runCatching {
-                if (dlna != null) dlna.setVolume(v) else kodi?.setVolume(v)
+                if (dlna != null) dlna.dlnaOp() else kodi?.kodiOp()
             }.recoverCatching {
-                kodi?.setVolume(v)
-            }.onFailure { log("Volume error: ${it.message}") }
+                kodi?.kodiOp() ?: throw it
+            }.onSuccess {
+                onOk?.invoke()
+            }.onFailure { log("$errLabel: ${it.message}") }
         }
     }
 
+    fun setVolume(vol: Int) {
+        val v = vol.coerceIn(0, 100)
+        _volume.value = v to _volume.value.second
+        runRcCmd("Volume error", { setVolume(v) }, { setVolume(v) })
+    }
+
     fun toggleMute() {
-        val dlna = dlnaClient
-        val kodi = kodiClient
-        if (dlna == null && kodi == null) return
         val newMute = !_volume.value.second
         _volume.value = _volume.value.first to newMute
-        scope.launch {
-            runCatching {
-                if (dlna != null) dlna.setMute(newMute) else kodi?.setMute(newMute)
-                log(if (newMute) "Muted" else "Unmuted")
-            }.recoverCatching {
-                kodi?.setMute(newMute)
-                log(if (newMute) "Muted" else "Unmuted")
-            }.onFailure { log("Mute error: ${it.message}") }
+        runRcCmd("Mute error", { setMute(newMute) }, { setMute(newMute) }) {
+            log(if (newMute) "Muted" else "Unmuted")
         }
     }
 
@@ -946,13 +950,26 @@ class CastRepository private constructor(private val appContext: Context) {
         renewDevModeSession(tokenOverride = tok, force = false)
     }
 
+    private fun callDevModeApi(action: String, tok: String): JsonObject {
+        val req = Request.Builder()
+            .url("https://developer.lge.com/secure/$action?sessionToken=$tok")
+            .get()
+            .build()
+        return devHttp.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}: ${body.take(120)}")
+            val parsed = JsonParser.parseString(body.trim())
+            if (!parsed.isJsonObject) throw RuntimeException("Invalid JSON response from LG server")
+            parsed.asJsonObject
+        }
+    }
+
     fun renewDevModeSession(
         tokenOverride: String? = null,
         force: Boolean = true,
         onDone: ((Boolean, String) -> Unit)? = null,
     ) {
-        val raw = tokenOverride ?: settings.devModeToken
-        val tok = MediaUtils.extractDevSessionToken(raw)
+        val tok = MediaUtils.extractDevSessionToken(tokenOverride ?: settings.devModeToken)
         if (tok == null) {
             val msg = "Invalid or empty LG Developer Mode session token (alphanumeric only)."
             if (force) log(msg)
@@ -975,28 +992,13 @@ class CastRepository private constructor(private val appContext: Context) {
                 settings.devModeToken = tok
                 saveState()
                 val outcome = runCatching {
-                    val req = Request.Builder()
-                        .url("https://developer.lge.com/secure/ResetDevModeSession.dev?sessionToken=$tok")
-                        .get()
-                        .build()
-                    devHttp.newCall(req).execute().use { resp ->
-                        val body = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            throw RuntimeException("HTTP ${resp.code}: ${body.take(120)}")
-                        }
-                        val parsed = JsonParser.parseString(body.trim())
-                        if (!parsed.isJsonObject) {
-                            throw RuntimeException("Invalid JSON response from LG server")
-                        }
-                        val obj = parsed.asJsonObject
-                        val resVal = obj.get("result")?.asString.orEmpty()
-                        if (!resVal.equals("success", ignoreCase = true)) {
-                            val err = obj.get("errorMsg")?.asString ?: obj.get("message")?.asString ?: body.take(120)
-                            throw RuntimeException("LG server rejected renewal: $err")
-                        }
-                        val rem = queryDevSessionRemaining(tok)
-                        if (rem != null) "LG Dev Mode renewed • Server timer: $rem" else "LG Dev Mode session renewed"
+                    val obj = callDevModeApi("ResetDevModeSession.dev", tok)
+                    if (!obj.get("result")?.asString.equals("success", ignoreCase = true)) {
+                        val err = obj.get("errorMsg")?.asString ?: obj.get("message")?.asString ?: obj.toString().take(120)
+                        throw RuntimeException("LG server rejected renewal: $err")
                     }
+                    val rem = queryDevSessionRemaining(tok)
+                    if (rem != null) "LG Dev Mode renewed • Server timer: $rem" else "LG Dev Mode session renewed"
                 }
                 if (outcome.isSuccess) {
                     settings.devModeLastRenewMs = System.currentTimeMillis()
@@ -1013,107 +1015,62 @@ class CastRepository private constructor(private val appContext: Context) {
         }
     }
 
-    private fun queryDevSessionRemaining(tok: String): String? {
-        return runCatching {
-            val req = Request.Builder()
-                .url("https://developer.lge.com/secure/CheckDevModeSession.dev?sessionToken=$tok")
-                .get()
-                .build()
-            devHttp.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching null
-                val obj = JsonParser.parseString(resp.body?.string().orEmpty().trim()).asJsonObject
-                if (obj.get("result")?.asString.equals("success", ignoreCase = true)) {
-                    obj.get("errorMsg")?.asString?.takeIf { it.isNotBlank() }
-                } else {
-                    null
-                }
-            }
-        }.getOrNull()
-    }
+    private fun queryDevSessionRemaining(tok: String): String? = runCatching {
+        val obj = callDevModeApi("CheckDevModeSession.dev", tok)
+        if (obj.get("result")?.asString.equals("success", ignoreCase = true)) {
+            obj.get("errorMsg")?.asString?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+    }.getOrNull()
 
     fun checkDevModeSession(tokenOverride: String? = null, onDone: (Boolean, String) -> Unit) {
         val tok = MediaUtils.extractDevSessionToken(tokenOverride ?: settings.devModeToken)
-        if (tok == null) {
-            onDone(false, "Enter a valid Dev Mode token first.")
-            return
-        }
+            ?: return onDone(false, "Enter a valid Dev Mode token first.")
         scope.launch {
             val rem = queryDevSessionRemaining(tok)
-            if (rem != null) {
-                onDone(true, "Server timer remaining: $rem")
-            } else {
-                onDone(false, "Could not query LG server timer (check internet or token)")
-            }
+            if (rem != null) onDone(true, "Server timer remaining: $rem")
+            else onDone(false, "Could not query LG server timer (check internet or token)")
         }
     }
 
-    fun syncTvDevModeApp(onDone: (String) -> Unit) {
-        val dev = _selectedDevice.value
-        if (dev == null) {
-            onDone("Select an LG TV first.")
-            return
-        }
-        if (ssap.status.value.state != SsapState.PAIRED) {
-            ssap.connect(dev.ip)
-            onDone("Pairing TV Remote first — click Allow on TV screen, then tap Sync TV App again.")
-            return
-        }
-        scope.launch {
-            val params = JsonObject().apply { addProperty("extend", true) }
-            val res = ssap.launchApp("com.palmdts.devmode", params)
-            val msg = res.map { "Sent extend launch to TV Developer Mode app" }
-                .getOrElse { it.message ?: "Failed to launch Developer Mode app on TV" }
-            log(msg)
-            onDone(msg)
-        }
+    fun syncTvDevModeApp(onDone: (String) -> Unit) = launchViaSsap(onDone) {
+        val params = JsonObject().apply { addProperty("extend", true) }
+        ssap.launchApp("com.palmdts.devmode", params).map { "Sent extend launch to TV Developer Mode app" }
     }
 
-    fun updateSettings(
-        connections: Int,
-        chunkMb: Float,
-        autoplay: Boolean,
-        cacheMaxGb: Float = settings.cacheMaxGb,
-        cacheAutoCleanDays: Int = settings.cacheAutoCleanDays,
-        readAheadMb: Int = settings.readAheadMb,
-        playerMode: String = settings.playerMode,
-        kodiPort: Int = settings.kodiPort,
-        kodiUser: String = settings.kodiUser,
-        kodiPass: String = settings.kodiPass,
-        devModeToken: String = settings.devModeToken,
-        devModeAutoRenew: Boolean = settings.devModeAutoRenew,
-    ) {
-        val normMode = if (playerMode.equals("KODI", ignoreCase = true)) "KODI" else "DLNA"
-        val modeChanged = normMode != settings.playerMode
-        val cleanTok = MediaUtils.extractDevSessionToken(devModeToken) ?: devModeToken.trim()
-        val tokenChanged = cleanTok.isNotEmpty() && cleanTok != settings.devModeToken
-        settings.connections = connections.coerceIn(1, 16)
-        settings.chunkMb = chunkMb.coerceIn(0.5f, 8.0f)
-        settings.autoplay = autoplay
-        settings.cacheMaxGb = if (cacheMaxGb <= 0f) 0f else cacheMaxGb.coerceIn(0.5f, 100.0f)
-        settings.cacheAutoCleanDays = cacheAutoCleanDays.coerceAtLeast(0)
-        settings.readAheadMb = readAheadMb.coerceIn(32, 4096)
+    fun updateSettings(patch: AppSettings.() -> Unit) {
+        val oldMode = settings.playerMode
+        val oldToken = settings.devModeToken
+        settings.patch()
+        val normMode = if (settings.playerMode.equals("KODI", ignoreCase = true)) "KODI" else "DLNA"
+        val cleanTok = MediaUtils.extractDevSessionToken(settings.devModeToken) ?: settings.devModeToken.trim()
+        val modeChanged = normMode != oldMode
+        val tokenChanged = cleanTok.isNotEmpty() && cleanTok != oldToken
+
+        settings.connections = settings.connections.coerceIn(1, 16)
+        settings.chunkMb = settings.chunkMb.coerceIn(0.25f, 32.0f)
+        settings.cacheMaxGb = if (settings.cacheMaxGb <= 0f) 0f else settings.cacheMaxGb.coerceIn(0.5f, 100.0f)
+        settings.cacheAutoCleanDays = settings.cacheAutoCleanDays.coerceAtLeast(0)
+        settings.readAheadMb = settings.readAheadMb.coerceIn(32, 4096)
         settings.playerMode = normMode
-        settings.kodiPort = kodiPort.coerceIn(1, 65535)
-        settings.kodiUser = kodiUser.trim().ifEmpty { "kodi" }
-        settings.kodiPass = kodiPass
+        settings.kodiPort = settings.kodiPort.coerceIn(1, 65535)
+        settings.kodiUser = settings.kodiUser.trim().ifEmpty { "kodi" }
         settings.devModeToken = cleanTok
-        settings.devModeAutoRenew = devModeAutoRenew
-        if (tokenChanged) {
-            settings.devModeLastRenewMs = 0L
-        }
+        if (tokenChanged) settings.devModeLastRenewMs = 0L
         settings.schemaVersion = 5
+
         _playerMode.value = normMode
         proxy.setConcurrency(settings.connections, (settings.chunkMb * 1024 * 1024).toInt())
         proxy.configureCache(settings.cacheMaxGb, settings.cacheAutoCleanDays, settings.readAheadMb)
-        playbackController?.autoplay = autoplay
+        playbackController?.autoplay = settings.autoplay
         if (modeChanged) {
             _kodiTracks.value = null
             _selectedDevice.value?.let { rebuildPlaybackController(it, stopPrevious = true) }
         }
         saveState()
-        if (tokenChanged && settings.devModeAutoRenew) {
-            maybeAutoRenewDevSession()
-        }
+        if (tokenChanged && settings.devModeAutoRenew) maybeAutoRenewDevSession()
+
         val capLabel = if (settings.cacheMaxGb <= 0f) "OFF" else "${settings.cacheMaxGb} GB"
         val cleanLabel = if (settings.cacheAutoCleanDays <= 0) "never" else "${settings.cacheAutoCleanDays}d"
         log("Updated: $normMode, ${settings.connections} conns, ${settings.chunkMb} MB chunks, ${settings.readAheadMb} MB ahead, cache $capLabel (auto-clean: $cleanLabel)")
@@ -1134,10 +1091,8 @@ class CastRepository private constructor(private val appContext: Context) {
             val rawMode = settings.playerMode ?: "DLNA"
             settings.playerMode = if (rawMode.equals("KODI", ignoreCase = true)) "KODI" else "DLNA"
             if (settings.kodiPort <= 0) settings.kodiPort = 8080
-            @Suppress("USELESS_ELVIS")
-            if (settings.kodiUser == null) settings.kodiUser = "kodi"
-            @Suppress("USELESS_ELVIS")
-            if (settings.kodiPass == null) settings.kodiPass = ""
+            if ((settings.kodiUser as String?) == null) settings.kodiUser = "kodi"
+            if ((settings.kodiPass as String?) == null) settings.kodiPass = ""
             if ((settings.devModeToken as String?) == null) settings.devModeToken = ""
             if (settings.schemaVersion < 5) {
                 if (settings.cacheMaxGb <= 0f) settings.cacheMaxGb = 10.0f

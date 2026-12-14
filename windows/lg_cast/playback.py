@@ -137,9 +137,21 @@ class PlaylistController:
                     pass
                 time.sleep(0.3)
 
-            self.dlna.set_av_transport_uri(uri, ep.title, ep.mime_type, size=size)
-            self.dlna.play()
-            self._manual_stop = False
+            try:
+                try:
+                    self.dlna.set_av_transport_uri(uri, ep.title, ep.mime_type, size=size)
+                except Exception as exc:
+                    if not should_stop or not self._is_transient_dlna_error(exc):
+                        raise
+                    time.sleep(0.65)
+                    self.dlna.set_av_transport_uri(uri, ep.title, ep.mime_type, size=size)
+                is_dlna_mode = not callable(getattr(self.dlna, "set_playlist_queue", None))
+                self._play_with_retry(initial_wait=0.35 if is_dlna_mode else 0.0)
+                self._manual_stop = False
+            except Exception:
+                self._manual_stop = False
+                self._pending_resume_sec = 0
+                raise
 
         self._queue_next_async(one_based_index + 1)
         size_mb = f" ({size / (1024 * 1024):.1f} MB)" if size else ""
@@ -204,12 +216,47 @@ class PlaylistController:
             return
         self.play_episode(prv)
 
+    @staticmethod
+    def _is_transient_dlna_error(exc: Exception) -> bool:
+        msg = str(exc)
+        return any(tok in msg for tok in ("501", "701", "402", "Action Failed", "Transition not available", "timed out"))
+
+    def _play_with_retry(self, initial_wait: float = 0.0) -> None:
+        is_dlna_mode = not callable(getattr(self.dlna, "set_playlist_queue", None))
+        if not is_dlna_mode:
+            self.dlna.play()
+            return
+        if initial_wait > 0:
+            time.sleep(initial_wait)
+        last_exc: Exception | None = None
+        for attempt in range(6):
+            try:
+                if self.dlna.get_transport_info().get("state") == "PLAYING":
+                    return
+            except Exception:
+                pass
+            try:
+                self.dlna.play()
+                return
+            except Exception as exc:
+                last_exc = exc
+                try:
+                    if self.dlna.get_transport_info().get("state") == "PLAYING":
+                        return
+                except Exception:
+                    pass
+                if not self._is_transient_dlna_error(exc) or attempt == 5:
+                    raise
+                time.sleep(0.65 if attempt < 2 else 0.9)
+        if last_exc is not None:
+            raise last_exc
+
     def pause(self) -> None:
         self.dlna.pause()
         print("Paused.")
 
     def resume(self) -> None:
-        self.dlna.play()
+        self._play_with_retry(initial_wait=0.0)
         print("Resumed.")
 
     def stop(self) -> None:

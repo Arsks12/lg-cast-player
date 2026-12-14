@@ -464,7 +464,7 @@ If you already have `LG Cast Player.exe` running from the repository root while 
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for full release notes across `v1.0.0` – `v1.2.0`.
+See [CHANGELOG.md](CHANGELOG.md) for full release notes across `v1.0.0` – `v1.2.1`.
 
 ---
 

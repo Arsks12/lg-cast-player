@@ -119,7 +119,7 @@ class LgWebOsSsapClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleMainMessage(webSocket, ip, text)
+                handleMainMessage(ip, text)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -215,7 +215,7 @@ class LgWebOsSsapClient(
         ws.send(msg.toString())
     }
 
-    private fun handleMainMessage(ws: WebSocket, ip: String, text: String) {
+    private fun handleMainMessage(ip: String, text: String) {
         val obj = runCatching { gson.fromJson(text, JsonObject::class.java) }.getOrNull() ?: return
         val type = obj.get("type")?.asString ?: return
         val id = obj.get("id")?.asString
@@ -304,6 +304,17 @@ class LgWebOsSsapClient(
         }
         val frame = "type:button\nname:${name.uppercase()}\n\n"
         return pws.send(frame)
+    }
+
+    suspend fun sendMediaPlay(): Boolean {
+        if (_status.value.state != SsapState.PAIRED) return false
+        val resp = request("ssap://media.controls/play")
+        if (resp?.get("type")?.asString == "response" &&
+            resp.getAsJsonObject("payload")?.get("returnValue")?.asBoolean == true
+        ) {
+            return true
+        }
+        return sendButton("PLAY")
     }
 
     suspend fun trySetSystemCaptionSize(size: String): Result<String> {

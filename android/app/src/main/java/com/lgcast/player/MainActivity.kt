@@ -22,7 +22,6 @@ import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.ImageButton
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.TextView
@@ -39,10 +38,11 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.slider.Slider
 import com.lgcast.player.databinding.ActivityMainBinding
+import com.lgcast.player.databinding.ItemEpisodeBinding
+import com.lgcast.player.databinding.ItemPlaylistBinding
 import com.lgcast.player.databinding.SheetAddMediaBinding
 import com.lgcast.player.databinding.SheetFullPlayerBinding
 import com.lgcast.player.databinding.SheetLogsBinding
@@ -130,7 +130,7 @@ class MainActivity : AppCompatActivity() {
         setupListeners()
         observeFlows()
 
-        repo.scanTvs()
+        repo.restoreLastTvIfNeeded()
         handleIncomingIntent(intent)
         switchTab(NavTab.WATCH)
     }
@@ -378,115 +378,77 @@ class MainActivity : AppCompatActivity() {
         s.rowSetKodi.setOnClickListener { showKodiConnectionDialog() }
         s.rowSetAutoplay.setOnClickListener { s.setAutoplaySwitch.toggle() }
         s.setAutoplaySwitch.setOnCheckedChangeListener { _, isChecked ->
-            if (!suppressSwitchCallbacks) {
-                patchSettings(autoplay = isChecked)
-            }
+            if (!suppressSwitchCallbacks) patchSettings { autoplay = isChecked }
         }
 
         s.rowSetConns.setOnClickListener {
-            showNumericEditDialog(
+            showInputDialog(
                 title = "Concurrent Connections",
-                subtitle = "Number of parallel HTTP range connections (1 to 16).",
+                hint = "1 to 16",
                 initial = repo.settings.connections.toString(),
-                decimal = false,
-            ) { raw ->
-                val v = raw.toIntOrNull()
-                if (v != null) patchSettings(connections = v.coerceIn(1, 16))
-            }
+                message = "Number of parallel HTTP range connections (1 to 16).",
+                inputType = InputType.TYPE_CLASS_NUMBER,
+            ) { raw -> raw.toIntOrNull()?.let { v -> patchSettings { connections = v.coerceIn(1, 16) } } }
         }
         s.rowSetChunk.setOnClickListener {
-            showNumericEditDialog(
+            showInputDialog(
                 title = "Proxy Chunk Size (MB)",
-                subtitle = "Size of each range block fetched (e.g. 1.0, 2.0, 4.0 MB).",
+                hint = "e.g. 2.0",
                 initial = repo.settings.chunkMb.toString(),
-                decimal = true,
-            ) { raw ->
-                val v = raw.toFloatOrNull()
-                if (v != null && v > 0f) patchSettings(chunkMb = v.coerceIn(0.25f, 32f))
-            }
+                message = "Size of each range block fetched (e.g. 1.0, 2.0, 4.0 MB).",
+                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL,
+            ) { raw -> raw.toFloatOrNull()?.takeIf { it > 0f }?.let { v -> patchSettings { chunkMb = v.coerceIn(0.25f, 32f) } } }
         }
         s.rowSetReadahead.setOnClickListener {
             val presets = listOf(128, 256, 384, 512, 768, 1024)
             val labels = presets.map { "$it MB" }.toTypedArray() + "Custom..."
             val curIdx = presets.indexOf(repo.settings.readAheadMb).takeIf { it >= 0 } ?: 2
-            MaterialAlertDialogBuilder(this)
-                .setTitle("Forward Read-Ahead Buffer")
-                .setSingleChoiceItems(labels, curIdx) { dlg, which ->
-                    dlg.dismiss()
-                    if (which < presets.size) {
-                        patchSettings(readAheadMb = presets[which])
-                    } else {
-                        showNumericEditDialog(
-                            title = "Custom Read-Ahead (MB)",
-                            subtitle = "Prefetch window ahead of current TV position.",
-                            initial = repo.settings.readAheadMb.toString(),
-                            decimal = false,
-                        ) { raw ->
-                            raw.toIntOrNull()?.let { patchSettings(readAheadMb = it.coerceIn(32, 4096)) }
-                        }
-                    }
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
+            showPresetOrCustomDialog(
+                title = "Forward Read-Ahead Buffer",
+                labels = labels,
+                curIdx = curIdx,
+                customTitle = "Custom Read-Ahead (MB)",
+                customSubtitle = "Prefetch window ahead of current TV position.",
+                customInitial = repo.settings.readAheadMb.toString(),
+                decimal = false,
+                onPreset = { patchSettings { readAheadMb = presets[it] } },
+                onCustom = { raw -> raw.toIntOrNull()?.let { v -> patchSettings { readAheadMb = v.coerceIn(32, 4096) } } },
+            )
         }
-
         s.rowSetCacheGb.setOnClickListener {
             val presets = listOf(0f, 2f, 5f, 10f, 20f)
             val labels = arrayOf("OFF (0 GB)", "2.0 GB", "5.0 GB", "10.0 GB (Default)", "20.0 GB", "Custom...")
             val curIdx = presets.indexOfFirst { kotlin.math.abs(it - repo.settings.cacheMaxGb) < 0.05f }.takeIf { it >= 0 } ?: 3
-            MaterialAlertDialogBuilder(this)
-                .setTitle("Maximum Offline Cache Cap")
-                .setSingleChoiceItems(labels, curIdx) { dlg, which ->
-                    dlg.dismiss()
-                    if (which < presets.size) {
-                        patchSettings(cacheMaxGb = presets[which])
-                    } else {
-                        showNumericEditDialog(
-                            title = "Custom Cache Cap (GB)",
-                            subtitle = "Maximum disk space for cached stream chunks (0 disables).",
-                            initial = repo.settings.cacheMaxGb.toString(),
-                            decimal = true,
-                        ) { raw ->
-                            raw.toFloatOrNull()?.let { patchSettings(cacheMaxGb = it.coerceAtLeast(0f)) }
-                        }
-                    }
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
+            showPresetOrCustomDialog(
+                title = "Maximum Offline Cache Cap",
+                labels = labels,
+                curIdx = curIdx,
+                customTitle = "Custom Cache Cap (GB)",
+                customSubtitle = "Maximum disk space for cached stream chunks (0 disables).",
+                customInitial = repo.settings.cacheMaxGb.toString(),
+                decimal = true,
+                onPreset = { patchSettings { cacheMaxGb = presets[it] } },
+                onCustom = { raw -> raw.toFloatOrNull()?.let { v -> patchSettings { cacheMaxGb = v.coerceAtLeast(0f) } } },
+            )
         }
         s.rowSetAutoclean.setOnClickListener {
             val dayChoices = listOf(0, 1, 3, 7, 14, 30)
-            val dayLabels = arrayOf(
-                "Never (manual only)",
-                "After 1 day",
-                "After 3 days",
-                "After 7 days (default)",
-                "After 14 days",
-                "After 30 days",
-            )
+            val dayLabels = arrayOf("Never (manual only)", "After 1 day", "After 3 days", "After 7 days (default)", "After 14 days", "After 30 days")
             val curIdx = dayChoices.indexOf(repo.settings.cacheAutoCleanDays).takeIf { it >= 0 } ?: 3
-            MaterialAlertDialogBuilder(this)
-                .setTitle("Auto-Clean Cache Retention")
-                .setSingleChoiceItems(dayLabels, curIdx) { dlg, which ->
-                    dlg.dismiss()
-                    patchSettings(cacheAutoCleanDays = dayChoices[which])
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
+            showChoiceDialog("Auto-Clean Cache Retention", dayLabels, curIdx) { which ->
+                patchSettings { cacheAutoCleanDays = dayChoices[which] }
+            }
         }
         s.rowSetClearCache.setOnClickListener {
             val st = repo.getCacheStats()
-            if (st.usedBytes <= 0L) {
-                Toast.makeText(this, "Disk cache is already empty", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
+            if (st.usedBytes <= 0L) return@setOnClickListener toast("Disk cache is already empty")
             MaterialAlertDialogBuilder(this)
                 .setTitle("Clear Offline Cache?")
                 .setMessage("Delete ${st.fileCount} cached chunks from device storage?")
                 .setPositiveButton("Clear Cache") { _, _ ->
                     repo.clearDiskCache()
                     refreshSettingsScreen()
-                    Toast.makeText(this, "Disk cache cleared", Toast.LENGTH_SHORT).show()
+                    toast("Disk cache cleared")
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
@@ -495,9 +457,7 @@ class MainActivity : AppCompatActivity() {
         s.rowSetDevToken.setOnClickListener { showDevTokenDialog() }
         s.rowSetDevAuto.setOnClickListener { s.setDevAutoSwitch.toggle() }
         s.setDevAutoSwitch.setOnCheckedChangeListener { _, isChecked ->
-            if (!suppressSwitchCallbacks) {
-                patchSettings(devModeAutoRenew = isChecked)
-            }
+            if (!suppressSwitchCallbacks) patchSettings { devModeAutoRenew = isChecked }
         }
         s.setDevRenewBtn.setOnClickListener {
             s.setDevRenewBtn.isEnabled = false
@@ -508,16 +468,11 @@ class MainActivity : AppCompatActivity() {
                     s.setDevRenewBtn.text = "Force Renew"
                     devTimerExtraText = if (ok) msg else "Failed"
                     refreshSettingsScreen()
-                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    toast(msg, long = true)
                 }
             }
         }
-        s.setDevSyncTvBtn.setOnClickListener {
-            repo.syncTvDevModeApp { msg ->
-                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-            }
-        }
-
+        s.setDevSyncTvBtn.setOnClickListener { repo.syncTvDevModeApp { toast(it, long = true) } }
         s.rowSetBattery.setOnClickListener { maybePromptBatteryOptimization(force = true) }
         s.rowSetLogs.setOnClickListener { showLogsSheet() }
     }
@@ -612,72 +567,20 @@ class MainActivity : AppCompatActivity() {
         container.removeAllViews()
         val recents = repo.settings.recentPlaylists
         if (recents.isEmpty()) {
-            val empty = TextView(this).apply {
-                text = "Recently opened .m3u playlists will appear here."
-                setTextColor(getColor(R.color.fg_muted))
-                textSize = 13f
-                setPadding(dp(4), dp(4), dp(4), dp(8))
-            }
-            container.addView(empty)
+            container.addView(mutedHint("Recently opened .m3u playlists will appear here.", dp(4), dp(4), dp(8)))
             return
         }
         for (item in recents) {
-            val card = MaterialCardView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = dp(8) }
-                radius = dp(14).toFloat()
-                cardElevation = 0f
-                setCardBackgroundColor(getColor(R.color.bg_surface))
-                strokeColor = getColor(R.color.border_subtle)
-                strokeWidth = 1
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    loadM3uUri(Uri.parse(item.uri), append = false)
-                    binding.bottomNav.selectedItemId = R.id.nav_watch
-                }
+            val row = ItemPlaylistBinding.inflate(layoutInflater, container, false)
+            row.plName.text = item.title
+            row.plCount.text = "Tap to load .m3u playlist"
+            row.plMore.setImageResource(R.drawable.ic_chevron_right)
+            row.plMore.isClickable = false
+            row.root.setOnClickListener {
+                loadM3uUri(Uri.parse(item.uri), append = false)
+                binding.bottomNav.selectedItemId = R.id.nav_watch
             }
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = android.view.Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-            }
-            val icon = ImageView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(12) }
-                setImageResource(R.drawable.ic_history)
-                imageTintList = ColorStateList.valueOf(getColor(R.color.fg_muted))
-            }
-            val textStack = LinearLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                orientation = LinearLayout.VERTICAL
-            }
-            textStack.addView(
-                TextView(this).apply {
-                    text = item.title
-                    setTextColor(getColor(R.color.fg_primary))
-                    textSize = 14f
-                    maxLines = 1
-                },
-            )
-            textStack.addView(
-                TextView(this).apply {
-                    text = "Tap to load playlist"
-                    setTextColor(getColor(R.color.fg_muted))
-                    textSize = 12f
-                },
-            )
-            val chevron = ImageView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18))
-                setImageResource(R.drawable.ic_chevron_right)
-                imageTintList = ColorStateList.valueOf(getColor(R.color.fg_muted))
-            }
-            row.addView(icon)
-            row.addView(textStack)
-            row.addView(chevron)
-            card.addView(row)
-            container.addView(card)
+            container.addView(row.root)
         }
     }
 
@@ -776,34 +679,8 @@ class MainActivity : AppCompatActivity() {
         return if (t.length <= 10) "•••••• (${t.length} chars)" else "${t.take(4)}••••••••${t.takeLast(4)}"
     }
 
-    private fun patchSettings(
-        connections: Int = repo.settings.connections,
-        chunkMb: Float = repo.settings.chunkMb,
-        autoplay: Boolean = repo.settings.autoplay,
-        cacheMaxGb: Float = repo.settings.cacheMaxGb,
-        cacheAutoCleanDays: Int = repo.settings.cacheAutoCleanDays,
-        readAheadMb: Int = repo.settings.readAheadMb,
-        playerMode: String = repo.settings.playerMode,
-        kodiPort: Int = repo.settings.kodiPort,
-        kodiUser: String = repo.settings.kodiUser,
-        kodiPass: String = repo.settings.kodiPass,
-        devModeToken: String = repo.settings.devModeToken,
-        devModeAutoRenew: Boolean = repo.settings.devModeAutoRenew,
-    ) {
-        repo.updateSettings(
-            connections = connections,
-            chunkMb = chunkMb,
-            autoplay = autoplay,
-            cacheMaxGb = cacheMaxGb,
-            cacheAutoCleanDays = cacheAutoCleanDays,
-            readAheadMb = readAheadMb,
-            playerMode = playerMode,
-            kodiPort = kodiPort,
-            kodiUser = kodiUser,
-            kodiPass = kodiPass,
-            devModeToken = devModeToken,
-            devModeAutoRenew = devModeAutoRenew,
-        )
+    private fun patchSettings(block: AppSettings.() -> Unit) {
+        repo.updateSettings(block)
         refreshSettingsScreen()
     }
 
@@ -820,9 +697,9 @@ class MainActivity : AppCompatActivity() {
     private fun updateMiniAndFullPlayer(tabs: List<PlaylistTab>, playId: Int?, snap: PlaybackSnapshot) {
         val pTab = tabs.firstOrNull { it.plId == playId }
         val ep = pTab?.episodes?.getOrNull(snap.currentIdx)
-        val playing = snap.state in listOf("PLAYING", "LG_TRANSITIONING")
-        val buffering = snap.isBuffering || snap.state in listOf("TRANSITIONING", "LG_TRANSITIONING", "BUFFERING")
-        val stateLabel = formatStateLabel(snap.state, buffering)
+        val playing = ep != null && snap.state == "PLAYING"
+        val buffering = ep != null && (snap.isBuffering || snap.state in listOf("TRANSITIONING", "LG_TRANSITIONING", "BUFFERING"))
+        val stateLabel = if (ep == null) "IDLE" else formatStateLabel(snap.state, buffering)
 
         binding.miniPlayPause.setImageResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play)
         binding.miniBuffering.visibility = if (buffering) View.VISIBLE else View.GONE
@@ -834,7 +711,7 @@ class MainActivity : AppCompatActivity() {
             binding.miniSub.text = "Tap any item or + Add"
         }
 
-        if (snap.durSec > 0) {
+        if (ep != null && snap.durSec > 0) {
             binding.miniProgress.max = snap.durSec
             binding.miniProgress.progress = snap.relSec.coerceIn(0, snap.durSec)
         } else {
@@ -860,19 +737,25 @@ class MainActivity : AppCompatActivity() {
                 val sizeTxt = if (cachedSize != null) String.format(Locale.US, " • %.1f MB", cachedSize / (1024.0 * 1024.0)) else ""
                 b.fpTitle.text = ep.title
                 b.fpMeta.text = "${pTab.title} • ${ep.index}/${pTab.episodes.size}$sizeTxt"
-            }
-            if (snap.durSec > 0) {
-                val targetTo = maxOf(snap.durSec.toFloat(), 1f)
-                if (!isSeeking && b.fpSeekSlider.value > targetTo) {
-                    b.fpSeekSlider.value = targetTo
+                if (snap.durSec > 0) {
+                    val targetTo = maxOf(snap.durSec.toFloat(), 1f)
+                    if (!isSeeking && b.fpSeekSlider.value > targetTo) {
+                        b.fpSeekSlider.value = targetTo
+                    }
+                    b.fpSeekSlider.valueTo = targetTo
+                    b.fpDurTime.text = snap.duration
                 }
-                b.fpSeekSlider.valueTo = targetTo
-                b.fpDurTime.text = snap.duration
-            }
-            if (!isSeeking) {
-                val clamped = snap.relSec.toFloat().coerceIn(0f, b.fpSeekSlider.valueTo)
-                b.fpSeekSlider.value = clamped
-                b.fpRelTime.text = snap.relTime
+                if (!isSeeking) {
+                    b.fpSeekSlider.value = snap.relSec.toFloat().coerceIn(0f, b.fpSeekSlider.valueTo)
+                    b.fpRelTime.text = snap.relTime
+                }
+            } else {
+                b.fpTitle.text = "Nothing Playing"
+                b.fpMeta.text = "Ready"
+                b.fpSeekSlider.valueTo = 1f
+                b.fpSeekSlider.value = 0f
+                b.fpRelTime.text = "00:00:00"
+                b.fpDurTime.text = "00:00:00"
             }
         }
     }
@@ -907,27 +790,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showWatchTopMenu(anchor: View) {
-        val popup = PopupMenu(this, anchor)
-        popup.menu.add(0, 1, 0, "Save Playlist as .m3u...")
-        popup.menu.add(0, 2, 1, "Append .m3u to Current...")
-        popup.menu.add(0, 3, 2, "Rename Active Playlist...")
-        popup.menu.add(0, 4, 3, "Clear Items")
-        popup.menu.add(0, 5, 4, "TV Tracks & Remote")
-        popup.setOnMenuItemClickListener { item ->
-            val tab = repo.getViewTab()
-            when (item.itemId) {
-                1 -> triggerSaveM3u()
-                2 -> {
+        val tab = repo.getViewTab()
+        showPopupMenu(
+            anchor,
+            listOf(
+                "Save Playlist as .m3u..." to ::triggerSaveM3u,
+                "Append .m3u to Current..." to {
                     pendingAppendM3u = true
                     openM3uLauncher.launch(arrayOf("*/*"))
-                }
-                3 -> showRenamePlaylistDialog(tab)
-                4 -> repo.clearActivePlaylist()
-                5 -> showTvRemoteSheet()
-            }
-            true
-        }
-        popup.show()
+                },
+                "Rename Active Playlist..." to { showRenamePlaylistDialog(tab) },
+                "Clear Items" to { repo.clearActivePlaylist() },
+                "TV Tracks & Remote" to ::showTvRemoteSheet,
+            ),
+        )
     }
 
     private fun showFullPlayerSheet() {
@@ -986,9 +862,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTvRemoteSheet() {
-        val dev = repo.selectedDevice.value
-        if (dev == null) {
-            Toast.makeText(this, "Select an LG TV first", Toast.LENGTH_SHORT).show()
+        val dev = repo.selectedDevice.value ?: run {
+            toast("Select an LG TV first")
             showTvPickerSheet()
             return
         }
@@ -1055,126 +930,65 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        fun openKodiAudioPicker() {
+        fun openKodiPicker(isSub: Boolean) {
             val st = repo.kodiTracks.value
-            if (st == null || st.audioTracks.isEmpty()) {
+            if (st == null || (!isSub && st.audioTracks.isEmpty())) {
                 repo.refreshKodiTracks { loaded ->
-                    runOnUiThread {
-                        if (loaded == null || loaded.audioTracks.isEmpty()) {
-                            Toast.makeText(this, "No active Kodi video/audio tracks found yet", Toast.LENGTH_SHORT).show()
-                        } else {
-                            openKodiAudioPicker()
-                        }
-                    }
+                    val empty = loaded == null || (!isSub && loaded.audioTracks.isEmpty())
+                    if (empty) toast(if (isSub) "No active Kodi playback found yet" else "No active Kodi video/audio tracks found yet")
+                    else runOnUiThread { openKodiPicker(isSub) }
                 }
                 return
             }
-            val labels = st.audioTracks.map { it.displayLabel() }.toTypedArray()
-            val cur = st.audioTracks.indexOfFirst { it.index == st.activeAudioIdx }.takeIf { it >= 0 } ?: 0
-            MaterialAlertDialogBuilder(this)
-                .setTitle("Select Kodi Audio Track")
-                .setSingleChoiceItems(labels, cur) { d, which ->
-                    val chosen = st.audioTracks[which]
-                    repo.selectKodiAudioTrack(chosen.index) { msg ->
-                        runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
-                    }
-                    d.dismiss()
+            if (isSub) {
+                val labels = (listOf("OFF (Disable Subtitles)") + st.subtitleTracks.map { it.displayLabel() }).toTypedArray()
+                val cur = if (!st.subtitleEnabled) 0 else (st.subtitleTracks.indexOfFirst { it.index == st.activeSubIdx } + 1).coerceAtLeast(0)
+                showChoiceDialog("Select Kodi Subtitle Track", labels, cur) { which ->
+                    if (which == 0) repo.setSubtitles(false)
+                    else repo.selectKodiSubtitleTrack(st.subtitleTracks[which - 1].index) { toast(it) }
                 }
-                .setNegativeButton("Cancel", null)
-                .show()
-        }
-
-        fun openKodiSubPicker() {
-            val st = repo.kodiTracks.value
-            if (st == null) {
-                repo.refreshKodiTracks { loaded ->
-                    runOnUiThread {
-                        if (loaded == null) {
-                            Toast.makeText(this, "No active Kodi playback found yet", Toast.LENGTH_SHORT).show()
-                        } else {
-                            openKodiSubPicker()
-                        }
-                    }
-                }
-                return
-            }
-            val labels = (listOf("OFF (Disable Subtitles)") + st.subtitleTracks.map { it.displayLabel() }).toTypedArray()
-            val cur = if (!st.subtitleEnabled) {
-                0
             } else {
-                val i = st.subtitleTracks.indexOfFirst { it.index == st.activeSubIdx }
-                if (i >= 0) i + 1 else 0
-            }
-            MaterialAlertDialogBuilder(this)
-                .setTitle("Select Kodi Subtitle Track")
-                .setSingleChoiceItems(labels, cur) { d, which ->
-                    if (which == 0) {
-                        repo.setSubtitles(false)
-                    } else {
-                        val chosen = st.subtitleTracks[which - 1]
-                        repo.selectKodiSubtitleTrack(chosen.index) { msg ->
-                            runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
-                        }
-                    }
-                    d.dismiss()
+                val labels = st.audioTracks.map { it.displayLabel() }.toTypedArray()
+                val cur = st.audioTracks.indexOfFirst { it.index == st.activeAudioIdx }.takeIf { it >= 0 } ?: 0
+                showChoiceDialog("Select Kodi Audio Track", labels, cur) { which ->
+                    repo.selectKodiAudioTrack(st.audioTracks[which].index) { toast(it) }
                 }
-                .setNegativeButton("Cancel", null)
-                .show()
+            }
         }
 
-        b.trKodiAudioBtn.setOnClickListener { openKodiAudioPicker() }
-        b.trKodiSubBtn.setOnClickListener { openKodiSubPicker() }
-        b.trKodiLaunchBtn.setOnClickListener {
-            repo.launchKodiOnTv { msg ->
-                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-            }
-        }
+        b.trKodiAudioBtn.setOnClickListener { openKodiPicker(isSub = false) }
+        b.trKodiSubBtn.setOnClickListener { openKodiPicker(isSub = true) }
+        b.trKodiLaunchBtn.setOnClickListener { repo.launchKodiOnTv { toast(it, long = true) } }
         b.trKodiRefreshBtn.setOnClickListener {
             repo.refreshKodiTracks { st ->
-                runOnUiThread {
-                    val m = if (st != null) "Loaded ${st.audioTracks.size} audio, ${st.subtitleTracks.size} subtitle tracks" else "Kodi is not actively playing a video"
-                    Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
-                }
+                toast(if (st != null) "Loaded ${st.audioTracks.size} audio, ${st.subtitleTracks.size} subtitle tracks" else "Kodi is not actively playing a video")
             }
         }
 
         b.trPairBtn.setOnClickListener {
-            val force = repo.ssapStatus.value.state == SsapState.PAIRED
-            repo.pairOrReconnectSsap(forceRepair = force)
+            repo.pairOrReconnectSsap(forceRepair = repo.ssapStatus.value.state == SsapState.PAIRED)
         }
         b.trCcToggle.setOnClickListener { repo.setSubtitles(!repo.subsOn.value) }
-        b.trOpenBar.setOnClickListener {
-            if (isKodi) repo.sendKodiInput("MENU") else repo.sendTvButton("DOWN")
-        }
-        b.trCcKey.setOnClickListener {
-            if (isKodi) openKodiSubPicker() else repo.sendTvButton("CC")
-        }
-        b.trAudioKey.setOnClickListener {
-            if (isKodi) openKodiAudioPicker() else repo.sendTvButton("SAP")
-        }
-        b.trInfoKey.setOnClickListener {
-            if (isKodi) repo.sendKodiInput("INFO") else repo.sendTvButton("INFO")
-        }
-        b.trMenuKey.setOnClickListener {
-            if (isKodi) repo.sendKodiInput("MENU") else repo.sendTvButton("MENU")
-        }
+        b.trCcKey.setOnClickListener { if (isKodi) openKodiPicker(isSub = true) else repo.sendTvButton("CC") }
+        b.trAudioKey.setOnClickListener { if (isKodi) openKodiPicker(isSub = false) else repo.sendTvButton("SAP") }
 
-        fun applyCapSize(sz: String) {
-            repo.setSystemCaptionSize(sz) { msg ->
-                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-            }
+        listOf(b.trSizeSmall to "small", b.trSizeStd to "standard", b.trSizeLarge to "large").forEach { (btn, sz) ->
+            btn.setOnClickListener { repo.setSystemCaptionSize(sz) { toast(it, long = true) } }
         }
-        b.trSizeSmall.setOnClickListener { applyCapSize("small") }
-        b.trSizeStd.setOnClickListener { applyCapSize("standard") }
-        b.trSizeLarge.setOnClickListener { applyCapSize("large") }
-
-        b.trUp.setOnClickListener { if (isKodi) repo.sendKodiInput("UP") else repo.sendTvButton("UP") }
-        b.trDown.setOnClickListener { if (isKodi) repo.sendKodiInput("DOWN") else repo.sendTvButton("DOWN") }
-        b.trLeft.setOnClickListener { if (isKodi) repo.sendKodiInput("LEFT") else repo.sendTvButton("LEFT") }
-        b.trRight.setOnClickListener { if (isKodi) repo.sendKodiInput("RIGHT") else repo.sendTvButton("RIGHT") }
-        b.trOk.setOnClickListener { if (isKodi) repo.sendKodiInput("ENTER") else repo.sendTvButton("ENTER") }
-        b.trBack.setOnClickListener { if (isKodi) repo.sendKodiInput("BACK") else repo.sendTvButton("BACK") }
-        b.trExit.setOnClickListener { if (isKodi) repo.sendKodiInput("HOME") else repo.sendTvButton("EXIT") }
+        listOf(
+            b.trOpenBar to ("MENU" to "DOWN"),
+            b.trInfoKey to ("INFO" to "INFO"),
+            b.trMenuKey to ("MENU" to "MENU"),
+            b.trUp to ("UP" to "UP"),
+            b.trDown to ("DOWN" to "DOWN"),
+            b.trLeft to ("LEFT" to "LEFT"),
+            b.trRight to ("RIGHT" to "RIGHT"),
+            b.trOk to ("ENTER" to "ENTER"),
+            b.trBack to ("BACK" to "BACK"),
+            b.trExit to ("HOME" to "EXIT"),
+        ).forEach { (btn, keys) ->
+            btn.setOnClickListener { if (isKodi) repo.sendKodiInput(keys.first) else repo.sendTvButton(keys.second) }
+        }
 
         dlg.setOnDismissListener {
             statusJob.cancel()
@@ -1186,22 +1000,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun showPlayerModeDialog() {
         val modes = arrayOf("LG Media Player (Built-in DLNA)", "Kodi on LG TV (JSON-RPC + Auto-Launch)")
-        val curIdx = if (repo.isKodiMode()) 1 else 0
-        MaterialAlertDialogBuilder(this)
-            .setTitle("TV Player Mode")
-            .setSingleChoiceItems(modes, curIdx) { dlg, which ->
-                val targetMode = if (which == 1) "KODI" else "DLNA"
-                repo.setPlayerMode(targetMode)
-                refreshSettingsScreen()
-                Toast.makeText(
-                    this,
-                    if (targetMode == "KODI") "Switched to Kodi Mode" else "Switched to LG Media Player",
-                    Toast.LENGTH_SHORT,
-                ).show()
-                dlg.dismiss()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        showChoiceDialog("TV Player Mode", modes, if (repo.isKodiMode()) 1 else 0) { which ->
+            val targetMode = if (which == 1) "KODI" else "DLNA"
+            repo.setPlayerMode(targetMode)
+            refreshSettingsScreen()
+            toast(if (targetMode == "KODI") "Switched to Kodi Mode" else "Switched to LG Media Player")
+        }
     }
 
     private fun showTvPickerSheet() {
@@ -1222,12 +1026,7 @@ class MainActivity : AppCompatActivity() {
             b.tvListContainer.removeAllViews()
             val list = repo.devices.value
             if (list.isEmpty()) {
-                val tv = TextView(this).apply {
-                    text = "No DLNA TVs discovered yet. Make sure phone and TV are on the same Wi-Fi."
-                    setTextColor(getColor(R.color.fg_muted))
-                    setPadding(4, 8, 4, 8)
-                }
-                b.tvListContainer.addView(tv)
+                b.tvListContainer.addView(mutedHint("No DLNA TVs discovered yet. Make sure phone and TV are on the same Wi-Fi.", 4, 8, 8))
             } else {
                 for (dev in list) {
                     val btn = MaterialButton(this).apply {
@@ -1256,24 +1055,10 @@ class MainActivity : AppCompatActivity() {
         val devJob = lifecycleScope.launch { repo.devices.collect { populate() } }
         val modeJob = lifecycleScope.launch { repo.playerMode.collect { refreshModeButtons(it) } }
 
-        b.tvModeDlna.setOnClickListener {
-            repo.setPlayerMode("DLNA")
-            Toast.makeText(this, "Switched to LG Media Player", Toast.LENGTH_SHORT).show()
-        }
-        b.tvModeKodi.setOnClickListener {
-            repo.setPlayerMode("KODI")
-            Toast.makeText(this, "Switched to Kodi Mode", Toast.LENGTH_SHORT).show()
-        }
-        b.tvTestKodiBtn.setOnClickListener {
-            repo.testKodiConnection { _, msg ->
-                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-            }
-        }
-        b.tvLaunchKodiBtn.setOnClickListener {
-            repo.launchKodiOnTv { msg ->
-                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-            }
-        }
+        b.tvModeDlna.setOnClickListener { repo.setPlayerMode("DLNA"); toast("Switched to LG Media Player") }
+        b.tvModeKodi.setOnClickListener { repo.setPlayerMode("KODI"); toast("Switched to Kodi Mode") }
+        b.tvTestKodiBtn.setOnClickListener { repo.testKodiConnection { _, msg -> toast(msg, long = true) } }
+        b.tvLaunchKodiBtn.setOnClickListener { repo.launchKodiOnTv { toast(it, long = true) } }
         b.tvScanBtn.setOnClickListener { repo.scanTvs() }
         b.tvManualIpBtn.setOnClickListener {
             dlg.dismiss()
@@ -1286,17 +1071,12 @@ class MainActivity : AppCompatActivity() {
         dlg.show()
     }
 
-    private fun showManualIpDialog() {
-        val input = makeStyledEditText("e.g. 10.200.200.16", repo.settings.lastTvIp ?: "")
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Connect by TV IP")
-            .setView(wrapDialogInput(input))
-            .setPositiveButton("Connect") { _, _ ->
-                repo.connectByIp(input.text.toString())
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
+    private fun showManualIpDialog() = showInputDialog(
+        title = "Connect by TV IP",
+        hint = "e.g. 10.200.200.16",
+        initial = repo.settings.lastTvIp ?: "",
+        positiveLabel = "Connect",
+    ) { repo.connectByIp(it) }
 
     private fun showKodiConnectionDialog() {
         val container = LinearLayout(this).apply {
@@ -1310,95 +1090,102 @@ class MainActivity : AppCompatActivity() {
         val passEt = makeStyledEditText("Kodi Password (optional)", repo.settings.kodiPass).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
-        container.addView(dialogFieldLabel("Kodi Web Server Port"))
-        container.addView(portEt)
-        container.addView(dialogFieldLabel("Username"))
-        container.addView(userEt)
-        container.addView(dialogFieldLabel("Password"))
-        container.addView(passEt)
-
+        listOf("Kodi Web Server Port" to portEt, "Username" to userEt, "Password" to passEt).forEach { (lbl, et) ->
+            container.addView(dialogFieldLabel(lbl))
+            container.addView(et)
+        }
+        fun saveKodi() = patchSettings {
+            kodiPort = portEt.text.toString().toIntOrNull() ?: 8080
+            kodiUser = userEt.text.toString().trim()
+            kodiPass = passEt.text.toString()
+        }
         MaterialAlertDialogBuilder(this)
             .setTitle("Kodi JSON-RPC Settings")
             .setView(container)
-            .setPositiveButton("Save") { _, _ ->
-                patchSettings(
-                    kodiPort = portEt.text.toString().toIntOrNull() ?: 8080,
-                    kodiUser = userEt.text.toString().trim(),
-                    kodiPass = passEt.text.toString(),
-                )
-            }
+            .setPositiveButton("Save") { _, _ -> saveKodi() }
             .setNeutralButton("Test Kodi") { _, _ ->
-                patchSettings(
-                    kodiPort = portEt.text.toString().toIntOrNull() ?: 8080,
-                    kodiUser = userEt.text.toString().trim(),
-                    kodiPass = passEt.text.toString(),
-                )
-                repo.testKodiConnection { _, msg ->
-                    runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-                }
+                saveKodi()
+                repo.testKodiConnection { _, msg -> toast(msg, long = true) }
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun showDevTokenDialog() {
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
-        }
-        val helper = TextView(this).apply {
-            text = "Paste your LG session token or full webOS Dev Manager renew.sh script. Auto-extracted cleanly on save."
-            setTextColor(getColor(R.color.fg_muted))
-            textSize = 12f
-            setPadding(0, 0, 0, dp(10))
-        }
-        val tokenEt = makeStyledEditText("Session token or renew.sh text", repo.settings.devModeToken)
-        container.addView(helper)
-        container.addView(tokenEt)
+    private fun showDevTokenDialog() = showInputDialog(
+        title = "LG Developer Mode Token",
+        hint = "Session token or renew.sh text",
+        initial = repo.settings.devModeToken,
+        message = "Paste your LG session token or full webOS Dev Manager renew.sh script. Auto-extracted cleanly on save.",
+    ) { raw ->
+        patchSettings { devModeToken = raw }
+        probeDevSessionStatusIfNeeded()
+    }
 
+    private fun showChoiceDialog(title: String, labels: Array<String>, checkedIdx: Int, onPick: (Int) -> Unit) {
         MaterialAlertDialogBuilder(this)
-            .setTitle("LG Developer Mode Token")
-            .setView(container)
-            .setPositiveButton("Save") { _, _ ->
-                patchSettings(devModeToken = tokenEt.text.toString())
-                probeDevSessionStatusIfNeeded()
+            .setTitle(title)
+            .setSingleChoiceItems(labels, checkedIdx) { dlg, which ->
+                dlg.dismiss()
+                onPick(which)
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun showNumericEditDialog(
+    private fun showPresetOrCustomDialog(
         title: String,
-        subtitle: String,
-        initial: String,
+        labels: Array<String>,
+        curIdx: Int,
+        customTitle: String,
+        customSubtitle: String,
+        customInitial: String,
         decimal: Boolean,
-        onSave: (String) -> Unit,
+        onPreset: (Int) -> Unit,
+        onCustom: (String) -> Unit,
+    ) {
+        val lastIdx = labels.lastIndex
+        showChoiceDialog(title, labels, curIdx) { which ->
+            if (which < lastIdx) {
+                onPreset(which)
+            } else {
+                val type = InputType.TYPE_CLASS_NUMBER or if (decimal) InputType.TYPE_NUMBER_FLAG_DECIMAL else 0
+                showInputDialog(customTitle, "", customInitial, customSubtitle, type) { onCustom(it) }
+            }
+        }
+    }
+
+    private fun showInputDialog(
+        title: String,
+        hint: String,
+        initial: String,
+        message: String? = null,
+        inputType: Int = InputType.TYPE_CLASS_TEXT,
+        positiveLabel: String = "Save",
+        onSubmit: (String) -> Unit,
     ) {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(4))
         }
-        val sub = TextView(this).apply {
-            text = subtitle
-            setTextColor(getColor(R.color.fg_muted))
-            textSize = 13f
-            setPadding(0, 0, 0, dp(10))
+        if (!message.isNullOrBlank()) {
+            container.addView(
+                TextView(this).apply {
+                    text = message
+                    setTextColor(getColor(R.color.fg_muted))
+                    textSize = 13f
+                    setPadding(0, 0, 0, dp(10))
+                },
+            )
         }
-        val input = makeStyledEditText("", initial).apply {
-            inputType = if (decimal) {
-                InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-            } else {
-                InputType.TYPE_CLASS_NUMBER
-            }
+        val input = makeStyledEditText(hint, initial).apply {
+            this.inputType = inputType
             setSelection(text.length)
         }
-        container.addView(sub)
         container.addView(input)
-
         MaterialAlertDialogBuilder(this)
             .setTitle(title)
             .setView(container)
-            .setPositiveButton("Save") { _, _ -> onSave(input.text.toString().trim()) }
+            .setPositiveButton(positiveLabel) { _, _ -> onSubmit(input.text.toString().trim()) }
             .setNegativeButton("Cancel", null)
             .show()
     }
@@ -1413,7 +1200,7 @@ class MainActivity : AppCompatActivity() {
         b.logsCopyBtn.setOnClickListener {
             val cb = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cb?.setPrimaryClip(ClipData.newPlainText("LG Cast Logs", text))
-            Toast.makeText(this, "Copied ${repo.logs.value.size} log lines", Toast.LENGTH_SHORT).show()
+            toast("Copied ${repo.logs.value.size} log lines")
         }
         dlg.show()
     }
@@ -1458,102 +1245,66 @@ class MainActivity : AppCompatActivity() {
         builder.show()
     }
 
-    private fun showJumpDialog() {
-        val input = makeStyledEditText("05:30 or 1:12:00 or seconds", MediaUtils.formatHms(repo.playback.value.relSec))
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Jump to Timestamp")
-            .setView(wrapDialogInput(input))
-            .setPositiveButton("Seek") { _, _ ->
-                val hms = MediaUtils.parseSeekTarget(input.text.toString())
-                if (hms == null) {
-                    Toast.makeText(this, "Invalid timestamp format", Toast.LENGTH_SHORT).show()
-                } else {
-                    repo.seekToSeconds(MediaUtils.parseHms(hms))
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+    private fun showJumpDialog() = showInputDialog(
+        title = "Jump to Timestamp",
+        hint = "05:30 or 1:12:00 or seconds",
+        initial = MediaUtils.formatHms(repo.playback.value.relSec),
+        positiveLabel = "Seek",
+    ) { raw ->
+        val hms = MediaUtils.parseSeekTarget(raw)
+        if (hms == null) toast("Invalid timestamp format")
+        else repo.seekToSeconds(MediaUtils.parseHms(hms))
     }
 
-    private fun showRenamePlaylistDialog(tab: PlaylistTab) {
-        val input = makeStyledEditText("Playlist name", tab.title)
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Rename Playlist")
-            .setView(wrapDialogInput(input))
-            .setPositiveButton("Save") { _, _ -> repo.renamePlaylist(tab.plId, input.text.toString()) }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
+    private fun showRenamePlaylistDialog(tab: PlaylistTab) = showInputDialog(
+        title = "Rename Playlist",
+        hint = "Playlist name",
+        initial = tab.title,
+    ) { repo.renamePlaylist(tab.plId, it) }
 
     // ------------------------------------------------------------------ Menus & File Ops
     private fun showEpisodeMenu(ep: Episode, anchor: View) {
-        val popup = PopupMenu(this, anchor)
+        val tab = repo.getViewTab()
+        val list = tab.episodes.toMutableList()
+        val idx = ep.index - 1
         val savedSec = repo.getSavedPosition(ep.url)
-        popup.menu.add(0, 1, 0, if (savedSec >= 10) "Resume (${MediaUtils.formatHms(savedSec)})" else "Play on TV")
-        if (savedSec >= 10) {
-            popup.menu.add(0, 6, 1, "Play from Beginning (00:00)")
+        val items = mutableListOf<Pair<String, () -> Unit>>(
+            (if (savedSec >= 10) "Resume (${MediaUtils.formatHms(savedSec)})" else "Play on TV") to { repo.playEpisode(tab.plId, ep.index) },
+        )
+        if (savedSec >= 10) items += "Play from Beginning (00:00)" to { repo.playEpisode(tab.plId, ep.index, fromStart = true) }
+        fun swapAndSave(otherIdx: Int) {
+            val tmp = list[otherIdx]; list[otherIdx] = list[idx]; list[idx] = tmp
+            repo.updateTabEpisodes(tab.plId, list)
         }
-        popup.menu.add(0, 2, 2, "Move Up")
-        popup.menu.add(0, 3, 3, "Move Down")
-        popup.menu.add(0, 4, 4, "Edit Title / URL")
-        popup.menu.add(0, 5, 5, "Remove")
-        popup.setOnMenuItemClickListener { item ->
-            val tab = repo.getViewTab()
-            val list = tab.episodes.toMutableList()
-            val idx = ep.index - 1
-            when (item.itemId) {
-                1 -> repo.playEpisode(tab.plId, ep.index)
-                6 -> repo.playEpisode(tab.plId, ep.index, fromStart = true)
-                2 -> if (idx > 0) {
-                    val tmp = list[idx - 1]; list[idx - 1] = list[idx]; list[idx] = tmp
-                    repo.updateTabEpisodes(tab.plId, list)
-                }
-                3 -> if (idx < list.lastIndex) {
-                    val tmp = list[idx + 1]; list[idx + 1] = list[idx]; list[idx] = tmp
-                    repo.updateTabEpisodes(tab.plId, list)
-                }
-                4 -> showUrlDialog(editEp = ep)
-                5 -> {
-                    list.removeAt(idx)
-                    repo.updateTabEpisodes(tab.plId, list)
-                }
-            }
-            true
-        }
-        popup.show()
+        items += listOf(
+            "Move Up" to { if (idx > 0) swapAndSave(idx - 1) },
+            "Move Down" to { if (idx < list.lastIndex) swapAndSave(idx + 1) },
+            "Edit Title / URL" to { showUrlDialog(editEp = ep) },
+            "Remove" to { list.removeAt(idx); repo.updateTabEpisodes(tab.plId, list) },
+        )
+        showPopupMenu(anchor, items)
     }
 
     private fun showPlaylistMenu(tab: PlaylistTab, anchor: View) {
-        val popup = PopupMenu(this, anchor)
-        popup.menu.add(0, 1, 0, "Rename...")
-        popup.menu.add(0, 2, 1, "Save as .m3u...")
-        popup.menu.add(0, 3, 2, "Append .m3u...")
-        popup.menu.add(0, 4, 3, "Clear Items")
-        popup.menu.add(0, 5, 4, "Close Playlist")
-        popup.setOnMenuItemClickListener { item ->
-            repo.setViewPlaylist(tab.plId)
-            when (item.itemId) {
-                1 -> showRenamePlaylistDialog(tab)
-                2 -> triggerSaveM3u()
-                3 -> {
+        showPopupMenu(
+            anchor,
+            listOf(
+                "Rename..." to { showRenamePlaylistDialog(tab) },
+                "Save as .m3u..." to ::triggerSaveM3u,
+                "Append .m3u..." to {
                     pendingAppendM3u = true
                     openM3uLauncher.launch(arrayOf("*/*"))
-                }
-                4 -> repo.clearActivePlaylist()
-                5 -> repo.closePlaylist(tab.plId)
-            }
-            true
-        }
-        popup.show()
+                },
+                "Clear Items" to { repo.clearActivePlaylist() },
+                "Close Playlist" to { repo.closePlaylist(tab.plId) },
+            ),
+        ) { repo.setViewPlaylist(tab.plId) }
     }
 
     private fun loadM3uUri(uri: Uri, append: Boolean) {
         try {
             val eps = contentResolver.openInputStream(uri)?.use { MediaUtils.parseM3u(it) } ?: emptyList()
-            if (eps.isEmpty()) {
-                Toast.makeText(this, "No playable items found in M3U", Toast.LENGTH_SHORT).show()
-                return
-            }
+            if (eps.isEmpty()) return toast("No playable items found in M3U")
             val rawName = MediaUtils.queryDisplayName(this, uri) ?: "Playlist"
             val title = rawName.substringBeforeLast('.').ifBlank { rawName }
             if (append) {
@@ -1564,16 +1315,13 @@ class MainActivity : AppCompatActivity() {
                 binding.bottomNav.selectedItemId = R.id.nav_watch
             }
         } catch (e: Exception) {
-            Toast.makeText(this, "Error reading M3U: ${e.message}", Toast.LENGTH_LONG).show()
+            toast("Error reading M3U: ${e.message}", long = true)
         }
     }
 
     private fun triggerSaveM3u() {
         val tab = repo.getViewTab()
-        if (tab.episodes.isEmpty()) {
-            Toast.makeText(this, "Add at least one item before saving", Toast.LENGTH_SHORT).show()
-            return
-        }
+        if (tab.episodes.isEmpty()) return toast("Add at least one item before saving")
         saveM3uLauncher.launch("${tab.title}.m3u")
     }
 
@@ -1584,13 +1332,36 @@ class MainActivity : AppCompatActivity() {
             contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
             val name = MediaUtils.queryDisplayName(this, uri)?.substringBeforeLast('.') ?: tab.title
             repo.updateTabEpisodes(tab.plId, tab.episodes, newTitle = name, uriString = uri.toString())
-            Toast.makeText(this, "Saved $name.m3u", Toast.LENGTH_SHORT).show()
+            toast("Saved $name.m3u")
         } catch (e: Exception) {
-            Toast.makeText(this, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+            toast("Save failed: ${e.message}", long = true)
         }
     }
 
     // ------------------------------------------------------------------ UI Helpers
+    private fun showPopupMenu(anchor: View, items: List<Pair<String, () -> Unit>>, beforeAction: (() -> Unit)? = null) {
+        val popup = PopupMenu(this, anchor)
+        items.forEachIndexed { idx, (label, _) -> popup.menu.add(0, idx, idx, label) }
+        popup.setOnMenuItemClickListener { item ->
+            beforeAction?.invoke()
+            items.getOrNull(item.itemId)?.second?.invoke()
+            true
+        }
+        popup.show()
+    }
+
+    private fun mutedHint(msg: String, leftPx: Int, topPx: Int, bottomPx: Int): TextView =
+        TextView(this).apply {
+            text = msg
+            setTextColor(getColor(R.color.fg_muted))
+            textSize = 13f
+            setPadding(leftPx, topPx, leftPx, bottomPx)
+        }
+
+    private fun toast(msg: String, long: Boolean = false) = runOnUiThread {
+        Toast.makeText(this, msg, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+    }
+
     private fun makeStyledEditText(hintText: String, initial: String): EditText =
         EditText(this).apply {
             hint = hintText
@@ -1606,13 +1377,6 @@ class MainActivity : AppCompatActivity() {
             setTextColor(getColor(R.color.fg_muted))
             textSize = 12f
             setPadding(0, dp(8), 0, dp(2))
-        }
-
-    private fun wrapDialogInput(et: EditText): View =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
-            addView(et)
         }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -1634,38 +1398,32 @@ class MainActivity : AppCompatActivity() {
             notifyDataSetChanged()
         }
 
-        class VH(v: View) : RecyclerView.ViewHolder(v) {
-            val card: MaterialCardView = v.findViewById(R.id.item_card)
-            val num: TextView = v.findViewById(R.id.ep_num)
-            val title: TextView = v.findViewById(R.id.ep_title)
-            val meta: TextView = v.findViewById(R.id.ep_meta)
-            val more: ImageButton = v.findViewById(R.id.ep_more)
-        }
+        class VH(val b: ItemEpisodeBinding) : RecyclerView.ViewHolder(b.root)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
-            VH(LayoutInflater.from(parent.context).inflate(R.layout.item_episode, parent, false))
+            VH(ItemEpisodeBinding.inflate(android.view.LayoutInflater.from(parent.context), parent, false))
 
         override fun getItemCount(): Int = items.size
 
         override fun onBindViewHolder(h: VH, pos: Int) {
             val ep = items[pos]
             val active = (ep.index - 1 == playingIdx)
-            val ctx = h.itemView.context
-            h.num.text = if (active) "▶" else ep.index.toString()
-            h.num.setTextColor(ctx.getColor(if (active) R.color.playing_text else R.color.fg_muted))
-            h.num.setBackgroundColor(ctx.getColor(if (active) R.color.accent_crimson_container else R.color.bg_surface))
-            h.title.text = ep.title
-            h.title.setTextColor(ctx.getColor(if (active) R.color.playing_text else R.color.fg_primary))
+            val ctx = h.b.root.context
+            h.b.epNum.text = if (active) "▶" else ep.index.toString()
+            h.b.epNum.setTextColor(ctx.getColor(if (active) R.color.playing_text else R.color.fg_muted))
+            h.b.epNum.setBackgroundColor(ctx.getColor(if (active) R.color.accent_crimson_container else R.color.bg_surface))
+            h.b.epTitle.text = ep.title
+            h.b.epTitle.setTextColor(ctx.getColor(if (active) R.color.playing_text else R.color.fg_primary))
             val src = if (ep.isLocal) "Local" else "Stream"
             val fmt = ep.ext.removePrefix(".").uppercase().ifEmpty { "MKV" }
             val savedSec = getSavedSec(ep.url)
             val resumeTxt = if (savedSec >= 10) " • Resume ${MediaUtils.formatHms(savedSec)}" else ""
-            h.meta.text = "$src • $fmt$resumeTxt"
-            h.card.setCardBackgroundColor(ctx.getColor(if (active) R.color.playing_row else R.color.bg_card))
-            h.card.strokeColor = ctx.getColor(if (active) R.color.accent_crimson else R.color.border_subtle)
-            h.card.strokeWidth = if (active) 2 else 1
-            h.itemView.setOnClickListener { onPlay(ep) }
-            h.more.setOnClickListener { onMore(ep, it) }
+            h.b.epMeta.text = "$src • $fmt$resumeTxt"
+            h.b.itemCard.setCardBackgroundColor(ctx.getColor(if (active) R.color.playing_row else R.color.bg_card))
+            h.b.itemCard.strokeColor = ctx.getColor(if (active) R.color.accent_crimson else R.color.border_subtle)
+            h.b.itemCard.strokeWidth = if (active) 2 else 1
+            h.b.root.setOnClickListener { onPlay(ep) }
+            h.b.epMore.setOnClickListener { onMore(ep, it) }
         }
     }
 
@@ -1686,35 +1444,30 @@ class MainActivity : AppCompatActivity() {
             notifyDataSetChanged()
         }
 
-        class VH(v: View) : RecyclerView.ViewHolder(v) {
-            val card: MaterialCardView = v.findViewById(R.id.pl_card)
-            val name: TextView = v.findViewById(R.id.pl_name)
-            val count: TextView = v.findViewById(R.id.pl_count)
-            val more: ImageButton = v.findViewById(R.id.pl_more)
-        }
+        class VH(val b: ItemPlaylistBinding) : RecyclerView.ViewHolder(b.root)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
-            VH(LayoutInflater.from(parent.context).inflate(R.layout.item_playlist, parent, false))
+            VH(ItemPlaylistBinding.inflate(android.view.LayoutInflater.from(parent.context), parent, false))
 
         override fun getItemCount(): Int = items.size
 
         override fun onBindViewHolder(h: VH, pos: Int) {
             val tab = items[pos]
-            val ctx = h.itemView.context
+            val ctx = h.b.root.context
             val isViewing = tab.plId == viewId
             val isPlaying = tab.plId == playId && playState in listOf("PLAYING", "PAUSED_PLAYBACK", "LG_TRANSITIONING", "TRANSITIONING")
-            h.name.text = if (isPlaying) "▶  ${tab.title}" else tab.title
+            h.b.plName.text = if (isPlaying) "▶  ${tab.title}" else tab.title
             val badge = when {
                 isPlaying -> "Playing on TV"
                 isViewing -> "Active tab"
                 else -> "Tap to view"
             }
-            h.count.text = "${tab.episodes.size} items • $badge"
-            h.card.setCardBackgroundColor(ctx.getColor(if (isViewing) R.color.bg_card_elevated else R.color.bg_surface))
-            h.card.strokeWidth = if (isViewing) 3 else 1
-            h.card.strokeColor = ctx.getColor(if (isViewing) R.color.accent_crimson else R.color.border_subtle)
-            h.itemView.setOnClickListener { onSelect(tab) }
-            h.more.setOnClickListener { onMore(tab, it) }
+            h.b.plCount.text = "${tab.episodes.size} items • $badge"
+            h.b.plCard.setCardBackgroundColor(ctx.getColor(if (isViewing) R.color.bg_card_elevated else R.color.bg_surface))
+            h.b.plCard.strokeWidth = if (isViewing) 3 else 1
+            h.b.plCard.strokeColor = ctx.getColor(if (isViewing) R.color.accent_crimson else R.color.border_subtle)
+            h.b.root.setOnClickListener { onSelect(tab) }
+            h.b.plMore.setOnClickListener { onMore(tab, it) }
         }
     }
 }
