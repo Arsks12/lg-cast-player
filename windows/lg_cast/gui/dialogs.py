@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+import time
 from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import (
@@ -136,12 +138,21 @@ class SettingsDialog(QDialog):
         self.auto_chk = QCheckBox("Auto-play next episode & enable TV Next button")
         self.auto_chk.setChecked(parent.autoplay)
 
+        self.dev_token_edit = QLineEdit(parent.dev_mode_token)
+        self.dev_token_edit.setPlaceholderText("Session Token or ResetDevModeSession URL")
+        self.dev_token_edit.setClearButtonEnabled(True)
+        self.dev_auto_chk = QCheckBox("Auto-renew Dev Mode session every 24h on startup")
+        self.dev_auto_chk.setChecked(parent.dev_mode_auto_renew)
+        self.dev_status_lbl = QLabel(self._format_dev_status(parent.dev_mode_last_renew))
+        self.dev_status_lbl.setStyleSheet("font-size: 11px; color: #94a3b8;")
+
         form.addRow("Concurrent connections (aiohttp):", self.conn_spin)
         form.addRow("Chunk size (MB):", self.chunk_spin)
         form.addRow("TV Player Mode:", self.mode_combo)
         form.addRow("Kodi HTTP Port:", self.kodi_port_spin)
         form.addRow("Kodi Username:", self.kodi_user_edit)
         form.addRow("Kodi Password:", self.kodi_pass_edit)
+        form.addRow("Dev Mode Token:", self.dev_token_edit)
         layout.addLayout(form)
 
         kodi_hint = QLabel("In Kodi on TV: Settings → Services → Control → Enable 'Allow remote control via HTTP'.")
@@ -149,11 +160,19 @@ class SettingsDialog(QDialog):
         kodi_hint.setStyleSheet("font-size: 11px; color: #94a3b8;")
         layout.addWidget(kodi_hint)
         layout.addWidget(self.auto_chk)
+        layout.addWidget(self.dev_auto_chk)
+        layout.addWidget(self.dev_status_lbl)
 
         btns = QHBoxLayout()
         test_kodi_btn = QPushButton("Test Kodi HTTP")
         test_kodi_btn.clicked.connect(self._test_kodi)
+        self.force_renew_btn = QPushButton("Force Renew")
+        self.force_renew_btn.clicked.connect(self._force_renew_dev)
+        self.sync_tv_dev_btn = QPushButton("Sync TV App")
+        self.sync_tv_dev_btn.clicked.connect(self._sync_tv_dev)
         btns.addWidget(test_kodi_btn)
+        btns.addWidget(self.force_renew_btn)
+        btns.addWidget(self.sync_tv_dev_btn)
         btns.addStretch()
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
@@ -163,6 +182,44 @@ class SettingsDialog(QDialog):
         btns.addWidget(cancel_btn)
         btns.addWidget(apply_btn)
         layout.addLayout(btns)
+        parent.signals.dev_renewed.connect(self._on_dev_renewed)
+        parent.check_dev_session_async()
+
+    @staticmethod
+    def _format_dev_status(ts: float, extra: str = "") -> str:
+        if ts <= 0:
+            base = "Dev session last renewed: Never"
+        else:
+            hrs = max(0, int((time.time() - ts) // 3600))
+            dt = datetime.fromtimestamp(ts).strftime("%b %d, %H:%M")
+            base = f"Dev session last renewed: {dt} ({hrs}h ago)"
+        return f"{base} • {extra}" if extra else base
+
+    def _force_renew_dev(self) -> None:
+        self.force_renew_btn.setEnabled(False)
+        self.force_renew_btn.setText("Renewing...")
+        self.win.renew_dev_session_async(self.dev_token_edit.text(), force=True)
+
+    def _sync_tv_dev(self) -> None:
+        self.win.sync_tv_dev_mode_app()
+
+    def _on_dev_renewed(self, ok: bool, msg: str) -> None:
+        self.force_renew_btn.setEnabled(True)
+        self.force_renew_btn.setText("Force Renew")
+        if ok:
+            self.dev_token_edit.setText(self.win.dev_mode_token)
+        self.dev_status_lbl.setText(self._format_dev_status(self.win.dev_mode_last_renew, msg))
+        if ok and "Server timer remaining:" not in msg:
+            QMessageBox.information(self, "LG Developer Mode", msg)
+        elif not ok:
+            QMessageBox.warning(self, "LG Developer Mode", msg)
+
+    def closeEvent(self, event) -> None:
+        try:
+            self.win.signals.dev_renewed.disconnect(self._on_dev_renewed)
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     def _test_kodi(self) -> None:
         ok, msg = self.win.test_kodi_connection(
@@ -184,6 +241,8 @@ class SettingsDialog(QDialog):
             kodi_port=self.kodi_port_spin.value(),
             kodi_user=self.kodi_user_edit.text(),
             kodi_pass=self.kodi_pass_edit.text(),
+            dev_mode_token=self.dev_token_edit.text(),
+            dev_mode_auto_renew=self.dev_auto_chk.isChecked(),
         )
         self.accept()
 

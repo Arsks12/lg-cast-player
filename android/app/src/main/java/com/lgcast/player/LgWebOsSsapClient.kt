@@ -352,12 +352,15 @@ class LgWebOsSsapClient(
         return fallbackId
     }
 
-    suspend fun launchApp(appId: String): Result<String> {
+    suspend fun launchApp(appId: String, appParams: JsonObject? = null): Result<String> {
         if (_status.value.state != SsapState.PAIRED) {
             return Result.failure(IllegalStateException("Pair TV Remote first"))
         }
         val payload = JsonObject().apply {
             addProperty("id", appId)
+            if (appParams != null) {
+                add("params", appParams)
+            }
         }
         val resp = request("ssap://system.launcher/launch", payload)
             ?: return Result.failure(RuntimeException("TV did not respond"))

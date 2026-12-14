@@ -173,5 +173,95 @@
             android:text="In Kodi on TV: Settings → Services → Control → Enable 'Allow remote control via HTTP' (port 8080)."
             android:textColor="@color/fg_muted"
             android:textSize="11sp" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginVertical="14dp"
+            android:background="@color/border_subtle" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="LG Developer Mode Session Renewal"
+            android:textColor="@color/fg_primary"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <com.google.android.material.textfield.TextInputLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="Session Token (or ResetDevModeSession URL)">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/set_dev_token"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:inputType="textNoSuggestions" />
+        </com.google.android.material.textfield.TextInputLayout>
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/set_dev_auto_renew"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Auto-renew every 24h on app start"
+            android:textColor="@color/fg_primary" />
+
+        <TextView
+            android:id="@+id/set_dev_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Last renewed: Never"
+            android:textColor="@color/fg_muted"
+            android:textSize="12sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/set_dev_renew_btn"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:singleLine="true"
+                android:text="Force Renew"
+                android:textColor="@color/accent_cyan"
+                android:textSize="12sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/set_dev_sync_tv_btn"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:singleLine="true"
+                android:text="Sync TV App"
+                android:textColor="@color/fg_primary"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Note: ResetDevModeSession updates LG's server timer immediately; tap 'Sync TV App' to launch &amp; refresh the Developer Mode screen on TV."
+            android:textColor="@color/fg_muted"
+            android:textSize="11sp" />
     </LinearLayout>
 </ScrollView>

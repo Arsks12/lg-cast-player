@@ -187,6 +187,7 @@ class AppSignals(QObject):
     ssap_status = Signal(str, str)
     progress_updated = Signal(object, int, int, bool)
     kodi_tracks_updated = Signal(object)
+    dev_renewed = Signal(bool, str)
     play_error = Signal(str)
     toast_msg = Signal(str)
     log_msg = Signal(str)

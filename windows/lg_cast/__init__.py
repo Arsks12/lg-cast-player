@@ -36,7 +36,7 @@ from .proxy import (
     probe_url_sync,
     soap_ok,
 )
-from .ssap import WebOsSsapClient
+from .ssap import WebOsSsapClient, check_dev_mode_session, extract_dev_session_token, renew_dev_mode_session
 
 __all__ = [
     "AsyncServerThread",
@@ -63,8 +63,10 @@ __all__ = [
     "build_didl_container",
     "build_didl_item",
     "build_single_url_episode",
+    "check_dev_mode_session",
     "detect_ext_and_mime",
     "discover_renderers",
+    "extract_dev_session_token",
     "fetch_device_info",
     "format_hms",
     "get_lan_ip_for",
@@ -74,6 +76,7 @@ __all__ = [
     "parse_range_header",
     "parse_seek_target",
     "probe_url_sync",
+    "renew_dev_mode_session",
     "save_m3u",
     "soap_ok",
     "wrap_didl",

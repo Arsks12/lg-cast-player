@@ -73,6 +73,9 @@ data class AppSettings(
     var kodiPort: Int = 8080,
     var kodiUser: String = "kodi",
     var kodiPass: String = "",
+    var devModeToken: String = "",
+    var devModeAutoRenew: Boolean = true,
+    var devModeLastRenewMs: Long = 0L,
     var lastTvIp: String? = null,
     var lastPlIndex: Int = 0,
     var lastEpIndex: Int = 0,
@@ -298,5 +301,14 @@ object MediaUtils {
             if (f.isFile) return f.length()
         }
         return null
+    }
+
+    fun extractDevSessionToken(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        Regex("(?:sessionToken|SESSION_TOKEN)[=:]\\s*['\"]?([0-9a-zA-Z]+)").find(trimmed)?.let {
+            return it.groupValues[1]
+        }
+        return trimmed.takeIf { Regex("^[0-9a-zA-Z]+$").matches(it) }
     }
 }

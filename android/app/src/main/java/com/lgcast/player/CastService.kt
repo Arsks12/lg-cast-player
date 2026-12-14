@@ -180,6 +180,7 @@ class CastService : Service() {
         val repo = CastRepository.get(this)
         repo.ensureServerStarted()
         repo.restoreLastTvIfNeeded()
+        repo.maybeAutoRenewDevSession()
         if (cpuWakeLock?.isHeld != true) acquireKeepAliveLocks()
 
         when (intent?.action) {

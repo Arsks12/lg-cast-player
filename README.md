@@ -55,6 +55,7 @@ Smart TV casting tools usually fail in one of two ways: either they hand raw HTT
 -   **Auto-play next episode & position memory**: Queues the next track via `SetNextAVTransportURI` and watches `GetTransportInfo` / `GetPositionInfo` every second; auto-clears saved resume position when finished (`rel >= dur - 25s`).
 -   **Dual TV Player Modes (LG Media Player & Kodi webOS)**: Cast via built-in DLNA/UPnP *Media Player* **or** switch to **Kodi Mode** (`org.xbmc.kodi`) for SSAP auto-launch, full Kodi playlist queue sync (`Playlist.Clear` / `Playlist.Add` / `Player.Open`), and live audio & subtitle track switching over JSON-RPC.
 -   **Unified Episode-Named Proxy URLs**: Both DLNA and Kodi receive consistent `/pl/<pl_id>/ep/<idx>/<Title><ext>` stream URLs so episode names appear cleanly everywhere without duplicate queue entries.
+-   **Automatic LG Developer Mode Renewal**: Stores your webOS Developer Mode `sessionToken`, renews automatically on startup/every 24h via `ResetDevModeSession.dev`, displays live server timer (`CheckDevModeSession.dev`), and includes manual **Force Renew** + **Sync TV App** buttons.
 
 ### Windows Desktop App (`windows/`)
 -   Modern Windows 11 dark PySide6 UI with DWM immersive dark titlebar (`DwmSetWindowAttribute`).
@@ -85,6 +86,7 @@ Smart TV casting tools usually fail in one of two ways: either they hand raw HTT
 | **Subtitles ON/OFF & Track Remote** | ✅ `X_SetSubtitle` + `TvRemoteDialog` (SSAP) | ✅ `X_SetSubtitle` + `sheet_tv_remote` (SSAP) |
 | **Background WakeLock Survival** | Desktop window lifecycle | ✅ `CpuWakeLock` + `WifiLock` + notification exit |
 | **Kodi (webOS) Mode & Queue Sync** | ✅ JSON-RPC `:8080`, SSAP auto-launch & track picker | ✅ JSON-RPC `:8080`, SSAP auto-launch & track picker |
+| **LG Developer Mode Auto-Renew** | ✅ 24h auto-renew, timer check & SSAP sync | ✅ 24h auto-renew, timer check & SSAP sync |
 | **Persistent Disk Stream Cache** | In-memory sliding window | ✅ `10 GB` default LRU `.chk` cache + offline seek coverage |
 | **Standalone Package / CLI** | `LG Cast Player.exe` + `cast_playlist.py` CLI | `app-debug.apk` (`minSdk 24`, `targetSdk 34`) |
 

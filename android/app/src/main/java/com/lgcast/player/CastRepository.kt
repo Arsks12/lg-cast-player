@@ -5,6 +5,11 @@ import android.net.Uri
 import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -102,6 +107,11 @@ class CastRepository private constructor(private val appContext: Context) {
     val ssapStatus: StateFlow<SsapStatus> = ssap.status
 
     private val playPauseMutex = Mutex()
+    private val devRenewMutex = Mutex()
+    private val devHttp = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .build()
 
     @Volatile
     private var desiredPlaying: Boolean = false
@@ -164,6 +174,7 @@ class CastRepository private constructor(private val appContext: Context) {
             ssdpAdvertiser = SsdpAdvertiser(dms, port).also { it.start() }
             serverStarted = true
             startPeriodicCachePrune()
+            maybeAutoRenewDevSession()
             log("Media Server ready at $baseUrl")
         }
     }
@@ -175,6 +186,7 @@ class CastRepository private constructor(private val appContext: Context) {
             while (true) {
                 delay(6 * 60 * 60 * 1000L)
                 runCatching { proxy.pruneCache() }
+                maybeAutoRenewDevSession()
             }
         }
     }
@@ -926,6 +938,136 @@ class CastRepository private constructor(private val appContext: Context) {
         log("Cleared disk cache")
     }
 
+    fun maybeAutoRenewDevSession() {
+        if (!settings.devModeAutoRenew) return
+        val tok = MediaUtils.extractDevSessionToken(settings.devModeToken) ?: return
+        val elapsed = System.currentTimeMillis() - settings.devModeLastRenewMs
+        if (settings.devModeLastRenewMs > 0L && elapsed < 24L * 60L * 60L * 1000L) return
+        renewDevModeSession(tokenOverride = tok, force = false)
+    }
+
+    fun renewDevModeSession(
+        tokenOverride: String? = null,
+        force: Boolean = true,
+        onDone: ((Boolean, String) -> Unit)? = null,
+    ) {
+        val raw = tokenOverride ?: settings.devModeToken
+        val tok = MediaUtils.extractDevSessionToken(raw)
+        if (tok == null) {
+            val msg = "Invalid or empty LG Developer Mode session token (alphanumeric only)."
+            if (force) log(msg)
+            onDone?.invoke(false, msg)
+            return
+        }
+        scope.launch {
+            devRenewMutex.withLock {
+                if (!force) {
+                    if (!settings.devModeAutoRenew) {
+                        onDone?.invoke(false, "Auto-renew disabled")
+                        return@withLock
+                    }
+                    val elapsed = System.currentTimeMillis() - settings.devModeLastRenewMs
+                    if (settings.devModeLastRenewMs > 0L && elapsed < 24L * 60L * 60L * 1000L) {
+                        onDone?.invoke(true, "Already renewed within last 24h")
+                        return@withLock
+                    }
+                }
+                settings.devModeToken = tok
+                saveState()
+                val outcome = runCatching {
+                    val req = Request.Builder()
+                        .url("https://developer.lge.com/secure/ResetDevModeSession.dev?sessionToken=$tok")
+                        .get()
+                        .build()
+                    devHttp.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            throw RuntimeException("HTTP ${resp.code}: ${body.take(120)}")
+                        }
+                        val parsed = JsonParser.parseString(body.trim())
+                        if (!parsed.isJsonObject) {
+                            throw RuntimeException("Invalid JSON response from LG server")
+                        }
+                        val obj = parsed.asJsonObject
+                        val resVal = obj.get("result")?.asString.orEmpty()
+                        if (!resVal.equals("success", ignoreCase = true)) {
+                            val err = obj.get("errorMsg")?.asString ?: obj.get("message")?.asString ?: body.take(120)
+                            throw RuntimeException("LG server rejected renewal: $err")
+                        }
+                        val rem = queryDevSessionRemaining(tok)
+                        if (rem != null) "LG Dev Mode renewed • Server timer: $rem" else "LG Dev Mode session renewed"
+                    }
+                }
+                if (outcome.isSuccess) {
+                    settings.devModeLastRenewMs = System.currentTimeMillis()
+                    saveState()
+                    val okMsg = outcome.getOrThrow()
+                    log(okMsg)
+                    onDone?.invoke(true, okMsg)
+                } else {
+                    val errMsg = "Dev Mode renewal failed: ${outcome.exceptionOrNull()?.message}"
+                    log(errMsg)
+                    onDone?.invoke(false, errMsg)
+                }
+            }
+        }
+    }
+
+    private fun queryDevSessionRemaining(tok: String): String? {
+        return runCatching {
+            val req = Request.Builder()
+                .url("https://developer.lge.com/secure/CheckDevModeSession.dev?sessionToken=$tok")
+                .get()
+                .build()
+            devHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val obj = JsonParser.parseString(resp.body?.string().orEmpty().trim()).asJsonObject
+                if (obj.get("result")?.asString.equals("success", ignoreCase = true)) {
+                    obj.get("errorMsg")?.asString?.takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
+    fun checkDevModeSession(tokenOverride: String? = null, onDone: (Boolean, String) -> Unit) {
+        val tok = MediaUtils.extractDevSessionToken(tokenOverride ?: settings.devModeToken)
+        if (tok == null) {
+            onDone(false, "Enter a valid Dev Mode token first.")
+            return
+        }
+        scope.launch {
+            val rem = queryDevSessionRemaining(tok)
+            if (rem != null) {
+                onDone(true, "Server timer remaining: $rem")
+            } else {
+                onDone(false, "Could not query LG server timer (check internet or token)")
+            }
+        }
+    }
+
+    fun syncTvDevModeApp(onDone: (String) -> Unit) {
+        val dev = _selectedDevice.value
+        if (dev == null) {
+            onDone("Select an LG TV first.")
+            return
+        }
+        if (ssap.status.value.state != SsapState.PAIRED) {
+            ssap.connect(dev.ip)
+            onDone("Pairing TV Remote first — click Allow on TV screen, then tap Sync TV App again.")
+            return
+        }
+        scope.launch {
+            val params = JsonObject().apply { addProperty("extend", true) }
+            val res = ssap.launchApp("com.palmdts.devmode", params)
+            val msg = res.map { "Sent extend launch to TV Developer Mode app" }
+                .getOrElse { it.message ?: "Failed to launch Developer Mode app on TV" }
+            log(msg)
+            onDone(msg)
+        }
+    }
+
     fun updateSettings(
         connections: Int,
         chunkMb: Float,
@@ -937,9 +1079,13 @@ class CastRepository private constructor(private val appContext: Context) {
         kodiPort: Int = settings.kodiPort,
         kodiUser: String = settings.kodiUser,
         kodiPass: String = settings.kodiPass,
+        devModeToken: String = settings.devModeToken,
+        devModeAutoRenew: Boolean = settings.devModeAutoRenew,
     ) {
         val normMode = if (playerMode.equals("KODI", ignoreCase = true)) "KODI" else "DLNA"
         val modeChanged = normMode != settings.playerMode
+        val cleanTok = MediaUtils.extractDevSessionToken(devModeToken) ?: devModeToken.trim()
+        val tokenChanged = cleanTok.isNotEmpty() && cleanTok != settings.devModeToken
         settings.connections = connections.coerceIn(1, 16)
         settings.chunkMb = chunkMb.coerceIn(0.5f, 8.0f)
         settings.autoplay = autoplay
@@ -950,7 +1096,12 @@ class CastRepository private constructor(private val appContext: Context) {
         settings.kodiPort = kodiPort.coerceIn(1, 65535)
         settings.kodiUser = kodiUser.trim().ifEmpty { "kodi" }
         settings.kodiPass = kodiPass
-        settings.schemaVersion = 4
+        settings.devModeToken = cleanTok
+        settings.devModeAutoRenew = devModeAutoRenew
+        if (tokenChanged) {
+            settings.devModeLastRenewMs = 0L
+        }
+        settings.schemaVersion = 5
         _playerMode.value = normMode
         proxy.setConcurrency(settings.connections, (settings.chunkMb * 1024 * 1024).toInt())
         proxy.configureCache(settings.cacheMaxGb, settings.cacheAutoCleanDays, settings.readAheadMb)
@@ -960,6 +1111,9 @@ class CastRepository private constructor(private val appContext: Context) {
             _selectedDevice.value?.let { rebuildPlaybackController(it, stopPrevious = true) }
         }
         saveState()
+        if (tokenChanged && settings.devModeAutoRenew) {
+            maybeAutoRenewDevSession()
+        }
         val capLabel = if (settings.cacheMaxGb <= 0f) "OFF" else "${settings.cacheMaxGb} GB"
         val cleanLabel = if (settings.cacheAutoCleanDays <= 0) "never" else "${settings.cacheAutoCleanDays}d"
         log("Updated: $normMode, ${settings.connections} conns, ${settings.chunkMb} MB chunks, ${settings.readAheadMb} MB ahead, cache $capLabel (auto-clean: $cleanLabel)")
@@ -984,11 +1138,13 @@ class CastRepository private constructor(private val appContext: Context) {
             if (settings.kodiUser == null) settings.kodiUser = "kodi"
             @Suppress("USELESS_ELVIS")
             if (settings.kodiPass == null) settings.kodiPass = ""
-            if (settings.schemaVersion < 4) {
+            if ((settings.devModeToken as String?) == null) settings.devModeToken = ""
+            if (settings.schemaVersion < 5) {
                 if (settings.cacheMaxGb <= 0f) settings.cacheMaxGb = 10.0f
                 if (settings.cacheAutoCleanDays <= 0) settings.cacheAutoCleanDays = 7
                 if (settings.readAheadMb <= 0) settings.readAheadMb = 384
-                settings.schemaVersion = 4
+                if (settings.schemaVersion < 4) settings.devModeAutoRenew = true
+                settings.schemaVersion = 5
                 saveState()
             }
             if (state.playlists.isNotEmpty()) {

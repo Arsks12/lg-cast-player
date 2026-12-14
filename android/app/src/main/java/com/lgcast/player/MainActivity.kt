@@ -838,6 +838,11 @@ class MainActivity : AppCompatActivity() {
         val kodiPortEt = v.findViewById<EditText>(R.id.set_kodi_port)
         val kodiUserEt = v.findViewById<EditText>(R.id.set_kodi_user)
         val kodiPassEt = v.findViewById<EditText>(R.id.set_kodi_pass)
+        val devTokenEt = v.findViewById<EditText>(R.id.set_dev_token)
+        val devAutoSw = v.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.set_dev_auto_renew)
+        val devStatusTv = v.findViewById<TextView>(R.id.set_dev_status)
+        val devRenewBtn = v.findViewById<MaterialButton>(R.id.set_dev_renew_btn)
+        val devSyncTvBtn = v.findViewById<MaterialButton>(R.id.set_dev_sync_tv_btn)
 
         connEt.setText(repo.settings.connections.toString())
         chunkEt.setText(repo.settings.chunkMb.toString())
@@ -847,6 +852,49 @@ class MainActivity : AppCompatActivity() {
         kodiPortEt.setText(repo.settings.kodiPort.toString())
         kodiUserEt.setText(repo.settings.kodiUser)
         kodiPassEt.setText(repo.settings.kodiPass)
+        devTokenEt.setText(repo.settings.devModeToken)
+        devAutoSw.isChecked = repo.settings.devModeAutoRenew
+
+        fun refreshDevStatusLabel(extra: String? = null) {
+            val ts = repo.settings.devModeLastRenewMs
+            val timeStr = if (ts <= 0L) {
+                "Never"
+            } else {
+                val hrs = ((System.currentTimeMillis() - ts) / 3_600_000L).coerceAtLeast(0L)
+                val fmt = java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.getDefault()).format(java.util.Date(ts))
+                "$fmt (${hrs}h ago)"
+            }
+            devStatusTv.text = if (extra.isNullOrBlank()) "Last renewed: $timeStr" else "Last renewed: $timeStr • $extra"
+        }
+        refreshDevStatusLabel()
+        if (repo.settings.devModeToken.isNotBlank()) {
+            repo.checkDevModeSession(repo.settings.devModeToken) { ok, info ->
+                if (ok) runOnUiThread { refreshDevStatusLabel(info) }
+            }
+        }
+
+        devRenewBtn.setOnClickListener {
+            val raw = devTokenEt.text.toString()
+            devRenewBtn.isEnabled = false
+            devRenewBtn.text = "Renewing..."
+            repo.renewDevModeSession(tokenOverride = raw, force = true) { ok, msg ->
+                runOnUiThread {
+                    devRenewBtn.isEnabled = true
+                    devRenewBtn.text = "Force Renew"
+                    if (ok) {
+                        devTokenEt.setText(repo.settings.devModeToken)
+                    }
+                    refreshDevStatusLabel(if (ok) msg else "Failed")
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
+        devSyncTvBtn.setOnClickListener {
+            repo.syncTvDevModeApp { msg ->
+                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+            }
+        }
 
         var chosenMode = repo.settings.playerMode
         fun refreshModeBtn() {
@@ -934,6 +982,8 @@ class MainActivity : AppCompatActivity() {
                     kodiPort = kodiPort,
                     kodiUser = kodiUser,
                     kodiPass = kodiPass,
+                    devModeToken = devTokenEt.text.toString(),
+                    devModeAutoRenew = devAutoSw.isChecked,
                 )
             }
             .setNegativeButton("Cancel", null)

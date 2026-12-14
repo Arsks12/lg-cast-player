@@ -4,10 +4,66 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import ssl
 import threading
+import urllib.error
+import urllib.request
 
 import aiohttp
+
+
+def extract_dev_session_token(raw: str) -> str | None:
+    """Extract and validate an alphanumeric LG Developer Mode session token."""
+    trimmed = (raw or "").strip()
+    if not trimmed:
+        return None
+    m = re.search(r"(?:sessionToken|SESSION_TOKEN)[=:]\s*['\"]?([0-9a-zA-Z]+)", trimmed)
+    if m:
+        return m.group(1)
+    return trimmed if re.fullmatch(r"[0-9a-zA-Z]+", trimmed) else None
+
+
+def check_dev_mode_session(token: str, timeout: float = 6.0) -> str | None:
+    """Query LG server for remaining Developer Mode session time (e.g. '999:59:24')."""
+    tok = extract_dev_session_token(token)
+    if not tok:
+        return None
+    url = f"https://developer.lge.com/secure/CheckDevModeSession.dev?sessionToken={tok}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            obj = json.loads(resp.read().decode("utf-8", "replace").strip())
+            if isinstance(obj, dict) and str(obj.get("result") or "").lower() == "success":
+                rem = str(obj.get("errorMsg") or "").strip()
+                return rem or None
+    except Exception:
+        pass
+    return None
+
+
+def renew_dev_mode_session(token: str, timeout: float = 8.0) -> tuple[bool, str]:
+    """Call LG Developer Mode renewal API and verify JSON result == 'success'."""
+    tok = extract_dev_session_token(token)
+    if not tok:
+        return False, "Invalid or empty LG Developer Mode session token (alphanumeric only)."
+    url = f"https://developer.lge.com/secure/ResetDevModeSession.dev?sessionToken={tok}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", "replace").strip()
+            obj = json.loads(body)
+            if isinstance(obj, dict) and str(obj.get("result") or "").lower() == "success":
+                rem = check_dev_mode_session(tok, timeout=timeout)
+                if rem:
+                    return True, f"LG Dev Mode renewed • Server timer: {rem}"
+                return True, "LG Dev Mode session renewed"
+            err = (obj.get("errorMsg") or obj.get("message") or body[:120]) if isinstance(obj, dict) else body[:120]
+            return False, f"LG server rejected renewal: {err}"
+    except urllib.error.HTTPError as exc:
+        return False, f"Renewal HTTP {exc.code}"
+    except Exception as exc:
+        return False, f"Renewal failed: {exc}"
 
 
 class WebOsSsapClient:
@@ -248,6 +304,24 @@ class WebOsSsapClient:
         async def _go() -> None:
             resp = await self._request("ssap://com.webos.applicationManager/getForegroundAppInfo")
             cb(((resp or {}).get("payload") or {}).get("appId"))
+
+        asyncio.run_coroutine_threadsafe(_go(), self._loop)
+
+    def launch_app(self, app_id: str, params: dict | None = None, cb=None) -> None:
+        if self.state != "PAIRED" or self._loop is None:
+            if cb:
+                cb(False, "Pair TV Remote first")
+            return
+
+        async def _go() -> None:
+            payload: dict = {"id": app_id}
+            if params:
+                payload["params"] = params
+            resp = await self._request("ssap://system.launcher/launch", payload)
+            ok = bool(resp and resp.get("type") == "response" and (resp.get("payload") or {}).get("returnValue"))
+            msg = f"Launched {app_id} on TV" if ok else ((resp or {}).get("error") or f"Failed to launch {app_id} on TV")
+            if cb:
+                cb(ok, msg)
 
         asyncio.run_coroutine_threadsafe(_go(), self._loop)
 

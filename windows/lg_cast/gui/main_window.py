@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -50,8 +50,10 @@ from .. import (
     UpstreamMetaCache,
     WebOsSsapClient,
     build_single_url_episode,
+    check_dev_mode_session,
     detect_ext_and_mime,
     discover_renderers,
+    extract_dev_session_token,
     fetch_device_info,
     format_hms,
     get_lan_ip_for,
@@ -59,6 +61,7 @@ from .. import (
     parse_hms,
     parse_m3u,
     parse_seek_target,
+    renew_dev_mode_session,
     save_m3u,
 )
 from .dialogs import LogDialog, SettingsDialog, TvRemoteDialog, URLDialog
@@ -98,6 +101,10 @@ class LGCastWindow(QMainWindow):
         self.kodi_port = int(self.config.get("kodi_port") or 8080)
         self.kodi_user = str(self.config.get("kodi_user") if self.config.get("kodi_user") is not None else "kodi")
         self.kodi_pass = str(self.config.get("kodi_pass") or "")
+        self.dev_mode_token = str(self.config.get("dev_mode_token") or "")
+        self.dev_mode_auto_renew = bool(self.config.get("dev_mode_auto_renew", True))
+        self.dev_mode_last_renew = float(self.config.get("dev_mode_last_renew") or 0.0)
+        self._dev_renew_lock = threading.Lock()
         self.recent_playlists: list[str] = [
             p for p in self.config.get("recent_playlists", []) if isinstance(p, str) and Path(p).is_file()
         ][:8]
@@ -161,6 +168,11 @@ class LGCastWindow(QMainWindow):
         self._start_server_backend()
         self._load_initial_content(initial_target)
         self.scan_tvs()
+        self._maybe_auto_renew_dev_session()
+        self._dev_timer = QTimer(self)
+        self._dev_timer.setInterval(6 * 60 * 60 * 1000)
+        self._dev_timer.timeout.connect(self._maybe_auto_renew_dev_session)
+        self._dev_timer.start()
 
     # ------------------------------------------------------------------ Properties
     def is_kodi_mode(self) -> bool:
@@ -869,6 +881,9 @@ class LGCastWindow(QMainWindow):
                 "kodi_port": self.kodi_port,
                 "kodi_user": self.kodi_user,
                 "kodi_pass": self.kodi_pass,
+                "dev_mode_token": self.dev_mode_token,
+                "dev_mode_auto_renew": self.dev_mode_auto_renew,
+                "dev_mode_last_renew": self.dev_mode_last_renew,
                 "last_tv_ip": self.selected_device.ip if self.selected_device else self.config.get("last_tv_ip"),
                 "ssap_keys": self.ssap_keys,
                 "last_pl_idx": last_pl_idx,
@@ -1722,6 +1737,73 @@ class LGCastWindow(QMainWindow):
             self.ctrl.autoplay = self.autoplay
         self._save_config()
 
+    def _maybe_auto_renew_dev_session(self) -> None:
+        if not self.dev_mode_auto_renew:
+            return
+        tok = extract_dev_session_token(self.dev_mode_token)
+        if not tok:
+            return
+        if self.dev_mode_last_renew > 0 and (time.time() - self.dev_mode_last_renew) < 24 * 3600:
+            return
+        self.renew_dev_session_async(tok, force=False, notify_ui=False)
+
+    def renew_dev_session_async(self, token_override: str | None = None, force: bool = True, notify_ui: bool = True) -> None:
+        raw = self.dev_mode_token if token_override is None else token_override
+        tok = extract_dev_session_token(raw)
+        if not tok:
+            msg = "Invalid or empty LG Developer Mode session token (alphanumeric only)."
+            if force:
+                self.log(msg)
+            if notify_ui:
+                self.signals.dev_renewed.emit(False, msg)
+            return
+
+        def _worker() -> None:
+            with self._dev_renew_lock:
+                if not force:
+                    if not self.dev_mode_auto_renew:
+                        return
+                    if self.dev_mode_last_renew > 0 and (time.time() - self.dev_mode_last_renew) < 24 * 3600:
+                        return
+                self.dev_mode_token = tok
+                ok, msg = renew_dev_mode_session(tok)
+                if ok:
+                    self.dev_mode_last_renew = time.time()
+                self._save_config()
+                self.log(msg)
+                if notify_ui:
+                    self.signals.dev_renewed.emit(ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def check_dev_session_async(self) -> None:
+        tok = extract_dev_session_token(self.dev_mode_token)
+        if not tok:
+            return
+
+        def _worker() -> None:
+            rem = check_dev_mode_session(tok)
+            if rem:
+                self.signals.dev_renewed.emit(True, f"Server timer remaining: {rem}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def sync_tv_dev_mode_app(self) -> None:
+        if not self._ensure_tv():
+            return
+        assert self.selected_device is not None
+        if self.ssap.state != "PAIRED":
+            self.ssap.connect(self.selected_device.ip)
+            QMessageBox.information(self, "LG Developer Mode", "Pairing TV Remote first — click Accept on TV screen, then tap Sync TV App again.")
+            return
+
+        def _cb(ok: bool, msg: str) -> None:
+            out = "Sent extend launch to TV Developer Mode app" if ok else msg
+            self.log(out)
+            self.signals.dev_renewed.emit(ok, out)
+
+        self.ssap.launch_app("com.palmdts.devmode", params={"extend": True}, cb=_cb)
+
     def apply_settings(
         self,
         connections: int,
@@ -1731,6 +1813,8 @@ class LGCastWindow(QMainWindow):
         kodi_port: int | None = None,
         kodi_user: str | None = None,
         kodi_pass: str | None = None,
+        dev_mode_token: str | None = None,
+        dev_mode_auto_renew: bool | None = None,
     ) -> None:
         self.connections = connections
         self.chunk_mb = chunk_mb
@@ -1742,6 +1826,17 @@ class LGCastWindow(QMainWindow):
             self.kodi_user = kodi_user.strip() or "kodi"
         if kodi_pass is not None:
             self.kodi_pass = kodi_pass
+        token_changed = False
+        if dev_mode_token is not None:
+            clean_tok = extract_dev_session_token(dev_mode_token) or dev_mode_token.strip()
+            if clean_tok and clean_tok != self.dev_mode_token:
+                self.dev_mode_token = clean_tok
+                self.dev_mode_last_renew = 0.0
+                token_changed = True
+            elif not clean_tok:
+                self.dev_mode_token = ""
+        if dev_mode_auto_renew is not None:
+            self.dev_mode_auto_renew = bool(dev_mode_auto_renew)
         if self.kodi:
             self.kodi.update_credentials(self.kodi_port, self.kodi_user, self.kodi_pass)
         if self.ctrl:
@@ -1752,6 +1847,8 @@ class LGCastWindow(QMainWindow):
             self._set_player_mode(player_mode)
         else:
             self._save_config()
+        if token_changed and self.dev_mode_auto_renew:
+            self._maybe_auto_renew_dev_session()
         self.log(f"Settings updated: {self.player_mode}, {connections} connections, {chunk_mb:.1f} MB chunks")
 
     def _on_play_error(self, msg: str) -> None:
