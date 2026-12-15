@@ -4,6 +4,26 @@ All notable changes to **LG Cast Player** (Windows & Android) are documented in 
 
 ---
 
+## [v1.3.0] — 2026-12-15
+
+### Added
+- **Native Google Drive (`credentials.json` + OAuth2) on Android:**
+  - Added `GoogleDriveClient.kt` supporting user-supplied Google Cloud OAuth `credentials.json` file upload (or JSON/Client ID paste) and browser PKCE loopback sign-in (`http://127.0.0.1:<port>` with automatic `lgcast://oauth-done` return).
+  - Supports multi-account persistent `refresh_token` storage, automatic access-token refresh (including mid-stream `401/403` refresh), **My Drive**, **Shared Drives** (Team Drives), **Shared with Me**, shortcut resolution, cross-drive video search, one-tap casting, and folder queueing.
+  - Streams `gdrive://<accountId>/<fileId>/<name>` directly through `ConcurrentProxyServer.kt` with 4-connection range fetching, resume memory, and full 10 GB persistent disk caching.
+
+### Changed
+- **Minimalist Universal Caster UI Redesign (Android):**
+  - Replaced playlist-centric tabs with a clean 3-tab layout (**Cast** | **Drive** | **Settings**) in `bottom_nav_menu.xml`, `activity_main.xml`, `page_watch.xml`, and `page_drive.xml`.
+  - Moved the active **Now Playing / Ready to Cast** hero player inline on **Cast**, paired with a 2x2 quick-source grid (**Google Drive**, **Stream URL**, **Local Video**, **Playlists & .m3u**) and a compact **Up Next** queue shown only when items are queued.
+  - Moved `.m3u` playlist management into an on-demand `sheet_playlists.xml` bottom sheet and added **Google Drive Accounts** management in `page_settings.xml`.
+  - Updated Android version metadata to `versionCode 6` / `versionName 1.3.0` (`android/app/build.gradle`).
+
+### Fixed
+- Added `isLocalSeekable` + `streamLocalUnranged` sequential `InputStream` fallback in `ConcurrentProxyServer.kt` for non-seekable `content://` cloud streams, and fixed Settings cache card / Cast utility button layout clipping.
+
+---
+
 ## [v1.2.1] — 2026-12-14
 
 ### Fixed

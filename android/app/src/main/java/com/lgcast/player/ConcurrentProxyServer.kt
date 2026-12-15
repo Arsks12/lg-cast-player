@@ -14,6 +14,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -68,14 +69,49 @@ class UpstreamMetaCache(
         cache.remove(url)
     }
 
-    private fun resolveDirect(ep: Episode): UpstreamInfo {
+    @Volatile
+    var authHeaderForUrl: (suspend (url: String, epUrl: String?) -> String?)? = null
+
+    @Volatile
+    var gdriveResolver: (suspend (epUrl: String, forceRefresh: Boolean) -> UpstreamInfo?)? = null
+
+    private suspend fun baseReq(url: String, epUrl: String? = null): Request.Builder {
+        val b = Request.Builder().url(url).header("User-Agent", MediaUtils.USER_AGENT)
+        authHeaderForUrl?.invoke(url, epUrl)?.let { b.header("Authorization", it) }
+        return b
+    }
+
+    private fun isLocalSeekable(uri: Uri): Boolean {
+        if (uri.scheme != "content") return true
+        return try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                FileInputStream(pfd.fileDescriptor).use { fis ->
+                    fis.channel.position(0)
+                    true
+                }
+            } ?: false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private suspend fun resolveDirect(ep: Episode): UpstreamInfo {
         if (ep.isLocal) {
             val uri = Uri.parse(ep.url)
             val size = MediaUtils.queryFileSize(context, uri)
             val name = MediaUtils.queryDisplayName(context, uri)
-            return UpstreamInfo(ep.url, size, acceptRanges = size != null, filename = name, contentType = ep.mimeType)
+            val seekable = size != null && isLocalSeekable(uri)
+            val mime = if (uri.scheme == "content") context.contentResolver.getType(uri) ?: ep.mimeType else ep.mimeType
+            return UpstreamInfo(ep.url, size, acceptRanges = seekable, filename = name, contentType = mime)
         }
         cache[ep.url]?.let { return it }
+        if (ep.url.startsWith("gdrive://", ignoreCase = true)) {
+            gdriveResolver?.invoke(ep.url, false)?.let { info ->
+                cache[ep.url] = info
+                if (info.size != null && info.acceptRanges) diskCache?.saveMeta(ep.url, info)
+                return info
+            }
+        }
         val info = probeHttp(ep.url)
         if (info.size != null && info.acceptRanges) {
             cache[ep.url] = info
@@ -90,13 +126,18 @@ class UpstreamMetaCache(
         return info
     }
 
-    fun resolveSync(ep: Episode): UpstreamInfo = resolveDirect(ep)
+    fun resolveSync(ep: Episode): UpstreamInfo = cache[ep.url] ?: runBlocking { resolveDirect(ep) }
 
     suspend fun resolve(ep: Episode): UpstreamInfo {
         if (ep.isLocal) return resolveDirect(ep)
         cache[ep.url]?.let { return it }
         val mutex = locks.getOrPut(ep.url) { Mutex() }
         return mutex.withLock { resolveDirect(ep) }
+    }
+
+    suspend fun forceRefreshAuth(epUrl: String): UpstreamInfo? {
+        cache.remove(epUrl)
+        return gdriveResolver?.invoke(epUrl, true)?.also { cache[epUrl] = it }
     }
 
     fun probeHttp(url: String): UpstreamInfo {
@@ -471,6 +512,10 @@ class ConcurrentProxyServer(
         }
 
         val totalSize = info.size
+        if (ep.isLocal && (totalSize == null || !info.acceptRanges)) {
+            streamLocalUnranged(out, ep, totalSize)
+            return
+        }
         if (totalSize == null || !info.acceptRanges) {
             streamSingleFallback(out, ep, info.finalUrl, rangeHdr)
             return
@@ -550,46 +595,89 @@ class ConcurrentProxyServer(
         return start to minOf(end, total - 1L)
     }
 
-    private fun streamLocalFile(url: String, start: Long, end: Long, out: OutputStream) {
-        var remaining = end - start + 1L
-        val buf = ByteArray(64 * 1024)
-        val uri = Uri.parse(url)
-        val fis = if (uri.scheme == "content") {
-            val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return
-            FileInputStream(pfd.fileDescriptor).also {
-                // Keep pfd referenced until closed via channel or wrapper
-                try {
-                    it.channel.position(start)
-                    while (remaining > 0) {
-                        val n = it.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        remaining -= n
-                    }
-                    out.flush()
-                } finally {
-                    runCatching { it.close() }
-                    runCatching { pfd.close() }
-                }
-                return
-            }
-        } else {
-            FileInputStream(File(uri.path ?: url))
+    private fun streamLocalUnranged(out: OutputStream, ep: Episode, totalSize: Long?) {
+        val hdr = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            appendDlnaHeaders(ep, totalSize)
+            append("\r\n")
         }
-        fis.use { stream ->
-            stream.channel.position(start)
-            while (remaining > 0) {
-                val n = stream.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
-                if (n <= 0) break
-                out.write(buf, 0, n)
-                remaining -= n
+        out.write(hdr.toByteArray(Charsets.US_ASCII))
+        out.flush()
+        try {
+            val uri = Uri.parse(ep.url)
+            val stream = if (uri.scheme == "content") context.contentResolver.openInputStream(uri) else FileInputStream(File(uri.path ?: ep.url))
+            stream?.use { ins ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                }
+                out.flush()
             }
-            out.flush()
+        } catch (_: Exception) {
         }
     }
 
-    private fun streamSingleFallback(out: OutputStream, ep: Episode, url: String, rangeHdr: String?) {
+    private fun copyStreamRange(ins: java.io.InputStream, remainingStart: Long, out: OutputStream) {
+        var remaining = remainingStart
+        val buf = ByteArray(64 * 1024)
+        while (remaining > 0) {
+            val n = ins.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            remaining -= n
+        }
+        out.flush()
+    }
+
+    private fun streamLocalFile(url: String, start: Long, end: Long, out: OutputStream) {
+        val len = end - start + 1L
+        val uri = Uri.parse(url)
+        if (uri.scheme == "content") {
+            val soughtOk = try {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    FileInputStream(pfd.fileDescriptor).use { fis ->
+                        fis.channel.position(start)
+                        copyStreamRange(fis, len, out)
+                        true
+                    }
+                } ?: false
+            } catch (_: Exception) {
+                false
+            }
+            if (!soughtOk) {
+                context.contentResolver.openInputStream(uri)?.use { ins ->
+                    var toSkip = start
+                    while (toSkip > 0) {
+                        val skipped = ins.skip(toSkip)
+                        if (skipped <= 0) {
+                            if (ins.read() < 0) break
+                            toSkip -= 1
+                        } else {
+                            toSkip -= skipped
+                        }
+                    }
+                    copyStreamRange(ins, len, out)
+                }
+            }
+            return
+        }
+        FileInputStream(File(uri.path ?: url)).use { stream ->
+            stream.channel.position(start)
+            copyStreamRange(stream, len, out)
+        }
+    }
+
+    private fun effectiveConns(ep: Episode, targetUrl: String): Int = when {
+        MediaUtils.isLoopbackHost(targetUrl) -> minOf(connections, 2)
+        ep.url.startsWith("gdrive://", ignoreCase = true) -> minOf(connections, 4)
+        else -> connections
+    }.coerceIn(1, 16)
+
+    private suspend fun streamSingleFallback(out: OutputStream, ep: Episode, url: String, rangeHdr: String?) {
         val reqB = Request.Builder().url(url).header("User-Agent", MediaUtils.USER_AGENT)
+        dms.metaCache.authHeaderForUrl?.invoke(url, ep.url)?.let { reqB.header("Authorization", it) }
         if (rangeHdr != null) reqB.header("Range", rangeHdr)
         streamClient.newCall(reqB.build()).execute().use { resp ->
             val cl = resp.header("Content-Length")?.toLongOrNull()
@@ -614,6 +702,9 @@ class ConcurrentProxyServer(
 
     private suspend fun refreshAuthUrl(ep: Episode, currentUrl: String, code: Int, attempt: Int): String? {
         if (code !in listOf(401, 403, 410) || attempt != 0) return null
+        if (ep.url.startsWith("gdrive://", ignoreCase = true)) {
+            return dms.metaCache.forceRefreshAuth(ep.url)?.finalUrl ?: currentUrl
+        }
         dms.metaCache.invalidate(ep.url)
         return dms.metaCache.resolve(ep).finalUrl.ifEmpty { currentUrl }
     }
@@ -632,9 +723,9 @@ class ConcurrentProxyServer(
         val shouldCapture = cacheKeyUrl != null && diskCache.isEnabled() && expectedLen in 1L..(4L * 1024L * 1024L)
         for (attempt in 0..2) {
             coroutineContext.ensureActive()
-            val call = streamClient.newCall(
-                Request.Builder().url(url).header("User-Agent", MediaUtils.USER_AGENT).header("Range", "bytes=$start-$end").get().build(),
-            )
+            val reqB = Request.Builder().url(url).header("User-Agent", MediaUtils.USER_AGENT).header("Range", "bytes=$start-$end")
+            dms.metaCache.authHeaderForUrl?.invoke(url, ep.url)?.let { reqB.header("Authorization", it) }
+            val call = streamClient.newCall(reqB.get().build())
             val reg = coroutineContext[Job]?.invokeOnCompletion { call.cancel() }
             try {
                 call.execute().use { resp ->
@@ -673,9 +764,9 @@ class ConcurrentProxyServer(
         var url = targetUrl
         for (attempt in 0..3) {
             coroutineContext.ensureActive()
-            val call = streamClient.newCall(
-                Request.Builder().url(url).header("User-Agent", MediaUtils.USER_AGENT).header("Range", "bytes=$cStart-$cEnd").get().build(),
-            )
+            val reqB = Request.Builder().url(url).header("User-Agent", MediaUtils.USER_AGENT).header("Range", "bytes=$cStart-$cEnd")
+            dms.metaCache.authHeaderForUrl?.invoke(url, ep.url)?.let { reqB.header("Authorization", it) }
+            val call = streamClient.newCall(reqB.get().build())
             val reg = coroutineContext[Job]?.invokeOnCompletion { call.cancel() }
             try {
                 call.execute().use { resp ->
@@ -742,7 +833,7 @@ class ConcurrentProxyServer(
         val liveReadPos = AtomicLong(cursor)
         val topUpJob = if (cachedUntil < end && diskCache.isEnabled()) {
             launch(Dispatchers.IO) {
-                val conns = connections.coerceIn(2, 16)
+                val conns = effectiveConns(ep, targetUrl)
                 val nextTopUp = AtomicLong(cachedUntil + 1L)
                 val helpers = List(conns) { workerIdx ->
                     launch(Dispatchers.IO) {
@@ -835,7 +926,7 @@ class ConcurrentProxyServer(
         }
 
         val totalChunks = (((end - bodyStart) / cSize) + 1L).toInt()
-        val conns = connections.coerceIn(2, 16)
+        val conns = effectiveConns(ep, targetUrl)
         val ramWindow = minOf(maxOf(conns + 2, 10), 14)
 
         class RamChunk(val data: ByteArray, val held: AtomicBoolean = AtomicBoolean(true))

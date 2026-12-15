@@ -92,6 +92,13 @@ class CastRepository private constructor(private val appContext: Context) {
     private val _playerMode = MutableStateFlow("DLNA")
     val playerMode: StateFlow<String> = _playerMode.asStateFlow()
 
+    val driveClient = GoogleDriveClient()
+    private val _driveAccounts = MutableStateFlow<List<GoogleDriveAccount>>(emptyList())
+    val driveAccounts: StateFlow<List<GoogleDriveAccount>> = _driveAccounts.asStateFlow()
+
+    private val _activeDriveAccountId = MutableStateFlow<String?>(null)
+    val activeDriveAccountId: StateFlow<String?> = _activeDriveAccountId.asStateFlow()
+
     private val _kodiTracks = MutableStateFlow<KodiTrackState?>(null)
     val kodiTracks: StateFlow<KodiTrackState?> = _kodiTracks.asStateFlow()
 
@@ -140,6 +147,39 @@ class CastRepository private constructor(private val appContext: Context) {
     init {
         loadState()
         _playerMode.value = settings.playerMode
+        metaCache.gdriveResolver = { epUrl, forceRefresh ->
+            GoogleDriveClient.parseGDriveUrl(epUrl)?.let { (acctId, fileId) ->
+                val acct = settings.googleAccounts.firstOrNull { it.id == acctId }
+                    ?: settings.googleAccounts.firstOrNull()
+                    ?: throw RuntimeException("Google Drive account is not signed in")
+                if (forceRefresh) {
+                    driveClient.getValidAccessToken(acct, forceRefresh = true) { saveState() }
+                }
+                val item = driveClient.getFileMeta(acct, fileId) { saveState() }
+                val (ext, mime) = MediaUtils.detectExtAndMime(item.name, item.name, item.mimeType)
+                UpstreamInfo(
+                    finalUrl = GoogleDriveClient.mediaDownloadUrl(fileId),
+                    size = item.size,
+                    acceptRanges = item.size != null,
+                    filename = if (item.name.endsWith(ext, true)) item.name else "${item.name}$ext",
+                    contentType = mime,
+                )
+            }
+        }
+        metaCache.authHeaderForUrl = { url, epUrl ->
+            val gPair = epUrl?.let { GoogleDriveClient.parseGDriveUrl(it) }
+            if (gPair != null || url.contains("googleapis.com/drive/v3/", ignoreCase = true)) {
+                val acct = gPair?.first?.let { id -> settings.googleAccounts.firstOrNull { it.id == id } }
+                    ?: settings.googleAccounts.firstOrNull { it.id == settings.activeDriveAccountId }
+                    ?: settings.googleAccounts.firstOrNull()
+                acct?.let { a ->
+                    val tok = driveClient.getValidAccessToken(a) { saveState() }
+                    "Bearer $tok"
+                }
+            } else {
+                null
+            }
+        }
     }
 
     fun isKodiMode(): Boolean = settings.playerMode.equals("KODI", ignoreCase = true)
@@ -666,7 +706,7 @@ class CastRepository private constructor(private val appContext: Context) {
             try {
                 val info = metaCache.probeHttp(url)
                 val (ext, mime) = MediaUtils.detectExtAndMime(url, info.filename, info.contentType)
-                val autoTitle = info.filename?.substringBeforeLast('.')?.takeIf { it.isNotBlank() } ?: "Network Stream"
+                val autoTitle = MediaUtils.extractUrlTitle(url, info.filename)
                 val finalTitle = customTitle.trim().ifEmpty { autoTitle }
                 val tab = getViewTab()
                 val newEp = Episode(tab.episodes.size + 1, finalTitle, url, ext, mime)
@@ -684,18 +724,82 @@ class CastRepository private constructor(private val appContext: Context) {
     }
 
     fun addLocalUris(uris: List<Uri>, playFirst: Boolean) {
+        addMixedUris(uris, playFirst)
+    }
+
+    fun addMixedUris(uris: List<Uri>, playFirst: Boolean) {
         if (uris.isEmpty()) return
+        val httpUris = uris.filter { it.scheme.equals("http", true) || it.scheme.equals("https", true) }
+        val localUris = uris.filterNot { it.scheme.equals("http", true) || it.scheme.equals("https", true) }
+        if (httpUris.size == 1 && localUris.isEmpty()) {
+            addNetworkUrl(httpUris.first().toString(), "", playNow = playFirst)
+            return
+        }
         val tab = getViewTab()
         val startIdx = tab.episodes.size + 1
         val added = uris.mapIndexed { i, uri ->
-            val name = MediaUtils.queryDisplayName(appContext, uri) ?: "Video ${startIdx + i}"
-            val (ext, mime) = MediaUtils.detectExtAndMime(uri.toString(), filename = name)
-            val title = name.substringBeforeLast('.').ifBlank { name }
-            Episode(startIdx + i, title, uri.toString(), ext, mime)
+            val uStr = uri.toString()
+            if (uri.scheme.equals("http", true) || uri.scheme.equals("https", true)) {
+                val (ext, mime) = MediaUtils.detectExtAndMime(uStr)
+                Episode(startIdx + i, MediaUtils.extractUrlTitle(uStr), uStr, ext, mime)
+            } else {
+                val name = MediaUtils.queryDisplayName(appContext, uri) ?: "Video ${startIdx + i}"
+                val (ext, mime) = MediaUtils.detectExtAndMime(uStr, filename = name)
+                val title = name.substringBeforeLast('.').ifBlank { name }
+                Episode(startIdx + i, title, uStr, ext, mime)
+            }
         }
         updateTabEpisodes(tab.plId, tab.episodes + added)
-        log("Added ${added.size} local video(s)")
+        log("Added ${added.size} video(s)")
         if (playFirst) playEpisode(tab.plId, startIdx)
+    }
+
+    fun addDriveItems(accountId: String, items: List<DriveItem>, playFirst: Boolean) {
+        val files = items.filter { !it.isDir }
+        if (files.isEmpty()) return
+        val tab = getViewTab()
+        val startIdx = tab.episodes.size + 1
+        val added = files.mapIndexed { i, item ->
+            val (ext, mime) = MediaUtils.detectExtAndMime(item.name, filename = item.name, contentType = item.mimeType)
+            val title = item.name.substringBeforeLast('.').trim().ifBlank { item.name }
+            val gUrl = GoogleDriveClient.buildGDriveUrl(accountId, item.id, item.name)
+            Episode(startIdx + i, title, gUrl, ext, mime)
+        }
+        updateTabEpisodes(tab.plId, tab.episodes + added)
+        log("Queued ${added.size} video(s) from Google Drive")
+        if (playFirst) playEpisode(tab.plId, startIdx)
+    }
+
+    fun getActiveDriveAccount(): GoogleDriveAccount? =
+        settings.googleAccounts.firstOrNull { it.id == _activeDriveAccountId.value }
+            ?: settings.googleAccounts.firstOrNull()
+
+    fun selectDriveAccount(id: String) {
+        if (settings.googleAccounts.any { it.id == id }) {
+            settings.activeDriveAccountId = id
+            _activeDriveAccountId.value = id
+            saveState()
+        }
+    }
+
+    fun addOrReplaceDriveAccount(account: GoogleDriveAccount) {
+        settings.googleAccounts.removeAll { it.email.equals(account.email, true) && account.email.isNotBlank() }
+        settings.googleAccounts.add(0, account)
+        settings.activeDriveAccountId = account.id
+        _driveAccounts.value = settings.googleAccounts.toList()
+        _activeDriveAccountId.value = account.id
+        saveState()
+        log("Connected Google Drive (${account.email.ifBlank { account.displayName }})")
+    }
+
+    fun removeDriveAccount(id: String) {
+        settings.googleAccounts.removeAll { it.id == id }
+        if (settings.activeDriveAccountId == id) {
+            settings.activeDriveAccountId = settings.googleAccounts.firstOrNull()?.id
+        }
+        _driveAccounts.value = settings.googleAccounts.toList()
+        _activeDriveAccountId.value = settings.activeDriveAccountId
+        saveState()
     }
 
     fun getSavedPosition(url: String): Int = settings.positions[url]?.relSec ?: 0
@@ -1094,6 +1198,12 @@ class CastRepository private constructor(private val appContext: Context) {
             if ((settings.kodiUser as String?) == null) settings.kodiUser = "kodi"
             if ((settings.kodiPass as String?) == null) settings.kodiPass = ""
             if ((settings.devModeToken as String?) == null) settings.devModeToken = ""
+            if ((settings.googleAccounts as List<GoogleDriveAccount>?) == null) settings.googleAccounts = mutableListOf()
+            if (settings.activeDriveAccountId.isNullOrBlank() && settings.googleAccounts.isNotEmpty()) {
+                settings.activeDriveAccountId = settings.googleAccounts.first().id
+            }
+            _driveAccounts.value = settings.googleAccounts.toList()
+            _activeDriveAccountId.value = settings.activeDriveAccountId
             if (settings.schemaVersion < 5) {
                 if (settings.cacheMaxGb <= 0f) settings.cacheMaxGb = 10.0f
                 if (settings.cacheAutoCleanDays <= 0) settings.cacheAutoCleanDays = 7

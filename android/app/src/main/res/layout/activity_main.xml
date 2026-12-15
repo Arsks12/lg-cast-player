@@ -36,7 +36,7 @@
                     android:layout_height="wrap_content"
                     android:ellipsize="end"
                     android:maxLines="1"
-                    android:text="Playlist 1"
+                    android:text="LG Cast"
                     android:textColor="@color/fg_primary"
                     android:textSize="20sp"
                     android:textStyle="bold" />
@@ -48,7 +48,7 @@
                     android:layout_marginTop="1dp"
                     android:ellipsize="end"
                     android:maxLines="1"
-                    android:text="0 items"
+                    android:text="Universal TV Caster"
                     android:textColor="@color/fg_muted"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -72,7 +72,7 @@
                     android:layout_height="match_parent"
                     android:gravity="center_vertical"
                     android:orientation="horizontal"
-                    android:paddingHorizontal="12dp">
+                    android:paddingHorizontal="10dp">
 
                     <View
                         android:id="@+id/tv_status_dot"
@@ -87,10 +87,10 @@
                         android:layout_height="wrap_content"
                         android:ellipsize="end"
                         android:maxLines="1"
-                        android:maxWidth="136dp"
+                        android:maxWidth="148dp"
                         android:text="Connect TV"
                         android:textColor="@color/fg_primary"
-                        android:textSize="12sp"
+                        android:textSize="11sp"
                         android:textStyle="bold" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
@@ -101,17 +101,27 @@
                 android:layout_height="38dp"
                 android:layout_marginStart="4dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="Search items"
+                android:contentDescription="Search"
                 android:src="@drawable/ic_search"
                 app:tint="@color/fg_primary" />
 
             <ImageButton
-                android:id="@+id/btn_top_more"
+                android:id="@+id/btn_top_playlists"
                 android:layout_width="38dp"
                 android:layout_height="38dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="Playlist actions"
-                android:src="@drawable/ic_more"
+                android:contentDescription="Playlists"
+                android:src="@drawable/ic_playlists"
+                android:visibility="gone"
+                app:tint="@color/fg_primary" />
+
+            <ImageButton
+                android:id="@+id/btn_top_remote"
+                android:layout_width="38dp"
+                android:layout_height="38dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="TV Remote"
+                android:src="@drawable/ic_tv"
                 app:tint="@color/fg_primary" />
         </LinearLayout>
 
@@ -136,8 +146,8 @@
             layout="@layout/page_watch" />
 
         <include
-            android:id="@+id/page_playlists"
-            layout="@layout/page_playlists"
+            android:id="@+id/page_drive"
+            layout="@layout/page_drive"
             android:visibility="gone" />
 
         <include

@@ -81,6 +81,37 @@ data class AppSettings(
     var lastEpIndex: Int = 0,
     var positions: MutableMap<String, SavedPosition> = mutableMapOf(),
     var recentPlaylists: MutableList<RecentItem> = mutableListOf(),
+    var googleAccounts: MutableList<GoogleDriveAccount> = mutableListOf(),
+    var activeDriveAccountId: String? = null,
+)
+
+data class GoogleDriveAccount(
+    val id: String,
+    val email: String,
+    val displayName: String,
+    val clientId: String,
+    val clientSecret: String = "",
+    val refreshToken: String,
+    var accessToken: String = "",
+    var tokenExpiresAtMs: Long = 0L,
+)
+
+data class OAuthClientCreds(
+    val clientId: String,
+    val clientSecret: String = "",
+    val authUri: String = "https://accounts.google.com/o/oauth2/v2/auth",
+    val tokenUri: String = "https://oauth2.googleapis.com/token",
+    val isWebClient: Boolean = false,
+)
+
+data class DriveItem(
+    val id: String,
+    val name: String,
+    val mimeType: String,
+    val size: Long? = null,
+    val isDir: Boolean = false,
+    val driveId: String? = null,
+    val isSharedDrive: Boolean = false,
 )
 
 data class KodiAudioTrack(
@@ -157,6 +188,26 @@ object MediaUtils {
         ".m2ts" to "video/mp2ts",
         ".m3u8" to "application/vnd.apple.mpegurl",
     )
+
+    fun isVideoFile(name: String, mimeType: String? = null): Boolean {
+        val lower = name.lowercase(Locale.US)
+        if (MIME_BY_EXT.keys.any { it != ".m3u8" && lower.endsWith(it) }) return true
+        val m = mimeType?.lowercase(Locale.US).orEmpty()
+        return m.startsWith("video/")
+    }
+
+    fun isLoopbackHost(url: String): Boolean {
+        val host = runCatching { Uri.parse(url).host?.lowercase(Locale.US) }.getOrNull().orEmpty()
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
+    fun extractUrlTitle(url: String, contentDispFilename: String? = null): String {
+        val rawName = contentDispFilename?.takeIf { it.isNotBlank() } ?: run {
+            val pathSeg = runCatching { Uri.decode(Uri.parse(url).lastPathSegment ?: "") }.getOrNull().orEmpty()
+            pathSeg
+        }
+        return rawName.substringBeforeLast('.').trim().ifBlank { "Network Stream" }
+    }
 
     fun detectExtAndMime(
         url: String,
